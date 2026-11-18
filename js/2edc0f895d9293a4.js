@@ -495,8 +495,27 @@
   };
 
   /* Basit çizim aracı: mode 'Point' | 'LineString' | 'Polygon'. onDone(feature). */
-  H.drawer = function (api, onDone, onChange) {
+  H.drawer = function (api, onDone, onChange, dopts) {
     var map = api.map, mode = null, verts = [], hover = null;
+    // Dokunmatik ekranda parmak ucu geniş: ilk köşeye dokunarak kapatma eşiği büyür
+    var KAPAT_PX = window.matchMedia && matchMedia('(pointer: coarse)').matches ? 24 : 10;
+    // Harita üstü çizim çubuğu (Geri al / Bitir / Vazgeç): telefonda çift dokunma ve Enter güvenilir olmadığından çizim bu düğmelerle bitirilebilir
+    var cubuk = null;
+    if (!dopts || dopts.cubuk !== false) {
+      cubuk = document.createElement('div'); cubuk.className = 'harita-cizim'; cubuk.hidden = true;
+      cubuk.innerHTML = '<span class="hc-bilgi"></span><button type="button" data-hc="geri">Geri al</button><button type="button" data-hc="bitir">Bitir</button><button type="button" data-hc="vazgec">Vazgeç</button>';
+      map.getContainer().appendChild(cubuk);
+      cubuk.addEventListener('click', function (e) { var b = e.target.closest('[data-hc]'); if (!b) return; e.stopPropagation();
+        var t = b.getAttribute('data-hc'); if (t === 'geri') { verts.pop(); sketch(); } else if (t === 'bitir') finish(); else { verts = []; hover = null; sketch(); } });
+    }
+    function cubukGuncelle() {
+      if (!cubuk) return;
+      var acik = mode === 'Polygon' || mode === 'LineString'; cubuk.hidden = !acik; if (!acik) return;
+      var en = mode === 'Polygon' ? 3 : 2, n = verts.length;
+      cubuk.querySelector('.hc-bilgi').textContent = !n ? (mode === 'Polygon' ? 'Köşelere dokunun' : 'Noktalara dokunun') : n + ' köşe' + (n < en ? ' · en az ' + en : '');
+      cubuk.querySelector('[data-hc="geri"]').disabled = !n; cubuk.querySelector('[data-hc="vazgec"]').disabled = !n;
+      cubuk.querySelector('[data-hc="bitir"]').disabled = n < en;
+    }
     function sketch() {
       var f = [];
       if (verts.length) {
@@ -506,6 +525,7 @@
         verts.forEach(function (c) { f.push({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: c } }); });
       }
       api.setData('_sketch', { type: 'FeatureCollection', features: f }, { dash: [2, 1.5], radius: 3.5, fillOpacity: 0.15 });
+      cubukGuncelle();
       if (onChange) onChange(verts, mode);
     }
     function finish() {
@@ -524,7 +544,7 @@
       var c = [e.lngLat.lng, e.lngLat.lat];
       if (mode === 'Point') { onDone({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: c } }); return; }
       // ilk noktaya tıklanınca alanı kapat
-      if (mode === 'Polygon' && verts.length >= 3) { var p0 = map.project(verts[0]); if (Math.hypot(p0.x - e.point.x, p0.y - e.point.y) < 10) { finish(); return; } }
+      if (mode === 'Polygon' && verts.length >= 3) { var p0 = map.project(verts[0]); if (Math.hypot(p0.x - e.point.x, p0.y - e.point.y) < KAPAT_PX) { finish(); return; } }
       verts.push(c); sketch();
     });
     map.on('dblclick', function (e) { if (mode && mode !== 'Point') { e.preventDefault(); if (verts.length && mode === 'LineString') verts.pop(); finish(); } });

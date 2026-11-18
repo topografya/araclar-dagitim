@@ -271,6 +271,10 @@ details.menu[open]>summary::after{transform:translateY(1px) rotate(-135deg)}
 .harita-etiket{pointer-events:none;font-family:var(--f-display);font-size:11px;line-height:1.1;color:#222;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 2px #fff}
 .harita-etiket.il{font-size:12px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:#1A1A1A}
 .harita-etiket.ilce{font-size:11px;font-weight:500;color:#333}
+.harita-cizim{position:absolute;z-index:6;left:50%;bottom:30px;transform:translateX(-50%);display:flex;align-items:center;gap:6px;background:var(--paper);color:var(--text);border:1px solid var(--text);padding:5px 6px 5px 10px;box-shadow:0 4px 12px rgba(0,0,0,.2);font-size:13px;white-space:nowrap;max-width:calc(100% - 16px)}
+.harita-cizim[hidden]{display:none}.harita-cizim .hc-bilgi{margin-right:4px}.harita-cizim button{font:inherit;min-height:36px;padding:4px 10px;border:1px solid var(--text);background:transparent;color:inherit;cursor:pointer}
+.harita-cizim button[data-hc="bitir"]{background:var(--text);color:var(--paper)}.harita-cizim button:disabled{opacity:.35;cursor:default}
+@media (max-width:420px){.harita-cizim{font-size:12px;gap:4px}.harita-cizim button{padding:4px 7px}}
 .nf-ipucu,.harita-ipucu{position:absolute;z-index:5;pointer-events:none;background:#111;color:#fff;padding:8px 10px;font-size:12.5px;display:flex;flex-direction:column;gap:2px;max-width:220px;box-shadow:0 4px 12px rgba(0,0,0,.25)}
 .nf-ipucu strong,.harita-ipucu strong{font-size:13.5px}.nf-ipucu span,.harita-ipucu span{color:#bbb;font-size:11.5px}.nf-ipucu em,.harita-ipucu em{font-style:normal;font-family:var(--f-mono);font-size:12px}
 @media (max-width:520px){.nf-kpi{grid-template-columns:1fr 1fr}.nf-kd{font-size:17px}.nf-sr{grid-template-columns:24px minmax(70px,1fr) 60px auto}}

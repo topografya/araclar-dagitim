@@ -495,8 +495,27 @@
   };
 
   /* Basit çizim aracı: mode 'Point' | 'LineString' | 'Polygon'. onDone(feature). */
-  H.drawer = function (api, onDone, onChange) {
+  H.drawer = function (api, onDone, onChange, dopts) {
     var map = api.map, mode = null, verts = [], hover = null;
+    // Dokunmatik ekranda parmak ucu geniş: ilk köşeye dokunarak kapatma eşiği büyür
+    var KAPAT_PX = window.matchMedia && matchMedia('(pointer: coarse)').matches ? 24 : 10;
+    // Harita üstü çizim çubuğu (Geri al / Bitir / Vazgeç): telefonda çift dokunma ve Enter güvenilir olmadığından çizim bu düğmelerle bitirilebilir
+    var cubuk = null;
+    if (!dopts || dopts.cubuk !== false) {
+      cubuk = document.createElement('div'); cubuk.className = 'harita-cizim'; cubuk.hidden = true;
+      cubuk.innerHTML = '<span class="hc-bilgi"></span><button type="button" data-hc="geri">Geri al</button><button type="button" data-hc="bitir">Bitir</button><button type="button" data-hc="vazgec">Vazgeç</button>';
+      map.getContainer().appendChild(cubuk);
+      cubuk.addEventListener('click', function (e) { var b = e.target.closest('[data-hc]'); if (!b) return; e.stopPropagation();
+        var t = b.getAttribute('data-hc'); if (t === 'geri') { verts.pop(); sketch(); } else if (t === 'bitir') finish(); else { verts = []; hover = null; sketch(); } });
+    }
+    function cubukGuncelle() {
+      if (!cubuk) return;
+      var acik = mode === 'Polygon' || mode === 'LineString'; cubuk.hidden = !acik; if (!acik) return;
+      var en = mode === 'Polygon' ? 3 : 2, n = verts.length;
+      cubuk.querySelector('.hc-bilgi').textContent = !n ? (mode === 'Polygon' ? 'Köşelere dokunun' : 'Noktalara dokunun') : n + ' köşe' + (n < en ? ' · en az ' + en : '');
+      cubuk.querySelector('[data-hc="geri"]').disabled = !n; cubuk.querySelector('[data-hc="vazgec"]').disabled = !n;
+      cubuk.querySelector('[data-hc="bitir"]').disabled = n < en;
+    }
     function sketch() {
       var f = [];
       if (verts.length) {
@@ -506,6 +525,7 @@
         verts.forEach(function (c) { f.push({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: c } }); });
       }
       api.setData('_sketch', { type: 'FeatureCollection', features: f }, { dash: [2, 1.5], radius: 3.5, fillOpacity: 0.15 });
+      cubukGuncelle();
       if (onChange) onChange(verts, mode);
     }
     function finish() {
@@ -524,7 +544,7 @@
       var c = [e.lngLat.lng, e.lngLat.lat];
       if (mode === 'Point') { onDone({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: c } }); return; }
       // ilk noktaya tıklanınca alanı kapat
-      if (mode === 'Polygon' && verts.length >= 3) { var p0 = map.project(verts[0]); if (Math.hypot(p0.x - e.point.x, p0.y - e.point.y) < 10) { finish(); return; } }
+      if (mode === 'Polygon' && verts.length >= 3) { var p0 = map.project(verts[0]); if (Math.hypot(p0.x - e.point.x, p0.y - e.point.y) < KAPAT_PX) { finish(); return; } }
       verts.push(c); sketch();
     });
     map.on('dblclick', function (e) { if (mode && mode !== 'Point') { e.preventDefault(); if (verts.length && mode === 'LineString') verts.pop(); finish(); } });
@@ -566,94 +586,72 @@
 })();
 
 
-/* Semt Açısı ve Kestirme arayüzü */
-(window.TOOLS = window.TOOLS || {}).azimut = { init: function (root) {
+/* Fotoğraftan Konum arayüzü */
+(window.TOOLS = window.TOOLS || {}).exif = { init: function (root) {
   'use strict';
-  var O = window.TA.O, K = window.TA.K, U = window.U, $ = function (s) { return U.$(s, root); };
-  U.subtabs(root);
-  function unit() { return $('#az-unit').value; }
-  function uSym() { return unit() === 'grad' ? 'ᵍ' : '°'; }
-  function fmtAng(rad) {
-    if (unit() === 'grad') return U.num(rad * 200 / Math.PI, 4) + 'ᵍ';
-    return K.fmtDMS(rad * 180 / Math.PI, null, 1);
+  var EX = window.TA.EX, F = window.TA.F, K = window.TA.K, U = window.U, $ = function (s) { return U.$(s, root); };
+  U.zipper = function (name, data) { var o = {}; o[name] = typeof data === 'string' ? new TextEncoder().encode(data) : data; return F.zip(o); };
+  var api = window.HARITA.create($('#ex-map'), { center: [35.2, 39.1], zoom: 5, turkiye: true });
+  api.ipucu(['foto-pt'], function (p) { return p.dosya ? { ad: p.dosya, alt: p.cekim ? new Date(p.cekim).toLocaleString('tr-TR') : '', satirlar: p.yukseklik_m != null ? ['Yükseklik: ' + U.num(+p.yukseklik_m, 1) + ' m'] : [] } : null; }); // ortak bilgi kutusu
+  var rows = [], urls = [];
+  function fmtDate(d) { if (!(d instanceof Date) || isNaN(d)) return '—'; var p = function (n) { return (n < 10 ? '0' : '') + n; }; return p(d.getDate()) + '.' + p(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()); }
+  function render(sel) {
+    var withGps = rows.filter(function (r) { return r.lat != null; });
+    $('#ex-big').textContent = rows.length ? withGps.length + ' / ' + rows.length + ' fotoğrafta konum var' : '—';
+    $('#ex-meta').textContent = rows.length && withGps.length < rows.length ? 'Konumsuz fotoğraflar listede gösterilir ama dışa aktarılmaz.' : '';
+    $('#ex-tab').tBodies[0].innerHTML = rows.map(function (r, i) {
+      return '<tr data-i="' + i + '"' + (i === sel ? ' class="hl"' : '') + ' style="cursor:pointer"><td><div style="display:flex;gap:8px;align-items:center;min-width:0">' + (r.url ? '<img src="' + r.url + '" alt="" style="width:44px;height:44px;object-fit:cover;flex:none;background:var(--rule)">' : '') + '<span style="overflow-wrap:anywhere">' + U.esc(r.name) + '</span></div></td>' +
+        '<td class="m">' + (r.lat != null ? U.num(r.lat, 6) + '<br>' + U.num(r.lon, 6) + (r.dir != null ? '<span class="sub">yön ' + U.num(r.dir, 0) + '°</span>' : '') : '<span class="sub">konum yok</span>') + '</td>' +
+        '<td>' + fmtDate(r.date) + (r.cam ? '<span class="sub">' + U.esc(r.cam) + '</span>' : '') + '</td></tr>';
+    }).join('');
+    var fc = toFC();
+    api.setData('foto', fc, { radius: 6 });
+    api.setData('fsec', { type: 'FeatureCollection', features: sel != null && rows[sel] && rows[sel].lat != null ? fc.features.filter(function (f) { return f.properties.dosya === rows[sel].name; }) : [] }, { radius: 10, color: U.cssVar('--text'), line: U.cssVar('--amber') });
+    $('#ex-dl').disabled = !withGps.length;
   }
-  function num(id, what) { var v = K.parseNumber($(id).value); if (!isFinite(v)) throw new Error(what + ' sayı olmalı'); return v; }
-  function ang(id, what) {
-    var t = $(id).value, v = unit() === 'grad' ? K.parseNumber(String(t).replace(/\s*(grad|gon|g|ᵍ)\s*$/i, '')) : K.parseAngle(t, 'none');
-    if (!isFinite(v)) throw new Error(what + ' okunamadı' + (unit() === 'deg' ? ' (ondalık ya da 87°45′30″ biçiminde yazın)' : ''));
-    return v;
+  function toFC() {
+    return { type: 'FeatureCollection', features: rows.filter(function (r) { return r.lat != null; }).map(function (r) {
+      return { type: 'Feature', properties: { ad: r.name, dosya: r.name, cekim: r.date instanceof Date && !isNaN(r.date) ? r.date.toISOString() : '', yukseklik_m: r.alt != null ? +r.alt.toFixed(1) : null, yon_derece: r.dir != null ? +r.dir.toFixed(1) : null, kamera: r.cam || '' },
+        geometry: { type: 'Point', coordinates: [r.lon, r.lat] } };
+    }) };
   }
-  function guard(errId, fn) { var e = $(errId); try { fn(); e.hidden = true; } catch (x) { e.textContent = x.message; e.hidden = false; } }
-
-  function t2() { guard('#t2-err', function () {
-    var A = { y: num('#t2-ay', 'A–Y'), x: num('#t2-ax', 'A–X') }, B = { y: num('#t2-by', 'B–Y'), x: num('#t2-bx', 'B–X') };
-    var r = O.secondTask(A, B);
-    $('#t2-big').textContent = fmtAng(r.rad);
-    $('#t2-meta').textContent = 's_AB = ' + U.num(r.s, 3) + ' m';
-    $('#t2-kv').innerHTML = '<dt>ΔY</dt><dd>' + U.num(r.dy, 3) + ' m</dd><dt>ΔX</dt><dd>' + U.num(r.dx, 3) + ' m</dd>' +
-      '<dt>t_AB</dt><dd>' + U.num(r.grad, 5) + 'ᵍ · ' + K.fmtDMS(r.deg, null, 2) + ' ' + U.copyBtn(unit() === 'grad' ? r.grad.toFixed(5) : r.deg.toFixed(7)) + '</dd>' +
-      '<dt>t_BA</dt><dd>' + U.num((r.grad + 200) % 400, 5) + 'ᵍ · ' + K.fmtDMS((r.deg + 180) % 360, null, 2) + '</dd>' +
-      '<dt>s_AB</dt><dd>' + U.num(r.s, 3) + ' m ' + U.copyBtn(r.s.toFixed(3)) + '</dd>';
-  }); }
-
-  function t1() { guard('#t1-err', function () {
-    var A = { y: num('#t1-ay', 'A–Y'), x: num('#t1-ax', 'A–X') }, t = ang('#t1-t', 'Semt açısı'), s = num('#t1-s', 'Kenar');
-    if (s <= 0) throw new Error('Kenar uzunluğu pozitif olmalı');
-    var B = O.firstTask(A, t, unit(), s);
-    $('#t1-big').textContent = 'Y ' + U.num(B.y, 3) + '   X ' + U.num(B.x, 3);
-    $('#t1-meta').textContent = 'B noktası, A\'dan ' + U.num(s, 3) + ' m';
-    $('#t1-kv').innerHTML = '<dt>ΔY = s·sin t</dt><dd>' + U.num(B.dy, 3) + ' m</dd><dt>ΔX = s·cos t</dt><dd>' + U.num(B.dx, 3) + ' m</dd>' +
-      '<dt>Y_B</dt><dd>' + U.num(B.y, 3) + ' ' + U.copyBtn(B.y.toFixed(3)) + '</dd><dt>X_B</dt><dd>' + U.num(B.x, 3) + ' ' + U.copyBtn(B.x.toFixed(3)) + '</dd>';
-  }); }
-
-  function ki() { guard('#ki-err', function () {
-    var A = { y: num('#ki-ay', 'A–Y'), x: num('#ki-ax', 'A–X') }, B = { y: num('#ki-by', 'B–Y'), x: num('#ki-bx', 'B–X') };
-    var a = ang('#ki-a', 'α'), b = ang('#ki-b', 'β'), side = $('#ki-side').value;
-    var r = O.forwardIntersection(A, B, a, b, unit(), side);
-    $('#ki-big').textContent = 'Y ' + U.num(r.P.y, 3) + '   X ' + U.num(r.P.x, 3);
-    $('#ki-meta').textContent = 'γ = ' + fmtAng(r.gamma) + (r.weak ? ' · zayıf kestirme (γ 30°–150° dışında)' : '');
-    $('#ki-kv').innerHTML = '<dt>s_AP</dt><dd>' + U.num(r.sAP, 3) + ' m</dd><dt>s_BP</dt><dd>' + U.num(r.sBP, 3) + ' m</dd>' +
-      '<dt>t_AP</dt><dd>' + fmtAng(r.tAP) + '</dd><dt>t_BP</dt><dd>' + fmtAng(r.tBP) + '</dd>' +
-      '<dt>Denetim</dt><dd>A ve B\'den bulunan P farkı ' + U.num(r.check * 1000, 3) + ' mm</dd>' +
-      '<dt>P</dt><dd>' + U.copyBtn(r.P.y.toFixed(3) + ' ' + r.P.x.toFixed(3)) + '</dd>';
-    sketch(A, B, r.P);
-  }); }
-
-  function sketch(A, B, P) {
-    var W = 520, H = 300, pad = 40, list = [A, B, P];
-    var ys = list.map(function (p) { return p.y; }), xs = list.map(function (p) { return p.x; });
-    var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys), minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
-    var sc = Math.min((W - 2 * pad) / Math.max(maxY - minY, 1e-9), (H - 2 * pad) / Math.max(maxX - minX, 1e-9));
-    var ox = (W - (maxY - minY) * sc) / 2, oy = (H - (maxX - minX) * sc) / 2;
-    function Q(p) { return [ox + (p.y - minY) * sc, H - oy - (p.x - minX) * sc]; }
-    var a = Q(A), b = Q(B), p = Q(P), h = '';
-    h += '<line x1="' + a[0] + '" y1="' + a[1] + '" x2="' + b[0] + '" y2="' + b[1] + '" stroke="var(--text)" stroke-width="2"/>';
-    h += '<line x1="' + a[0] + '" y1="' + a[1] + '" x2="' + p[0] + '" y2="' + p[1] + '" stroke="var(--amber)" stroke-width="1.6" stroke-dasharray="6 4"/>';
-    h += '<line x1="' + b[0] + '" y1="' + b[1] + '" x2="' + p[0] + '" y2="' + p[1] + '" stroke="var(--amber)" stroke-width="1.6" stroke-dasharray="6 4"/>';
-    [[a, 'A'], [b, 'B'], [p, 'P']].forEach(function (k) {
-      h += '<circle cx="' + k[0][0] + '" cy="' + k[0][1] + '" r="' + (k[1] === 'P' ? 5 : 4) + '" fill="' + (k[1] === 'P' ? 'var(--amber)' : 'var(--text)') + '" stroke="var(--text)"/>';
-      h += '<text class="svg-strong" x="' + (k[0][0] + 8) + '" y="' + (k[0][1] - 8) + '">' + k[1] + '</text>';
+  function handle(list) {
+    var files = Array.prototype.slice.call(list).filter(function (f) { return /^image\//.test(f.type) || /\.(heic|heif|tiff?|jpe?g|png)$/i.test(f.name); });
+    if (!files.length) { $('#ex-err').textContent = 'Görüntü dosyası seçilmedi.'; $('#ex-err').hidden = false; return; }
+    $('#ex-err').hidden = true;
+    Promise.all(files.map(function (f) {
+      return EX.parse(f, { tiff: true, exif: true, gps: true, xmp: false, icc: false, iptc: false, translateValues: true, reviveValues: true }).then(function (m) { return { f: f, m: m || {} }; }, function () { return { f: f, m: {} }; });
+    })).then(function (res) {
+      res.forEach(function (x) {
+        var m = x.m, url = /\.(heic|heif|tiff?)$/i.test(x.f.name) ? null : URL.createObjectURL(x.f); if (url) urls.push(url);
+        var lat = isFinite(m.latitude) ? m.latitude : null, lon = isFinite(m.longitude) ? m.longitude : null;
+        if (lat === 0 && lon === 0) { lat = lon = null; }
+        rows.push({ name: x.f.name, url: url, lat: lat, lon: lat == null ? null : lon, alt: isFinite(m.GPSAltitude) ? m.GPSAltitude * (m.GPSAltitudeRef === 1 ? -1 : 1) : null,
+          dir: isFinite(m.GPSImgDirection) ? m.GPSImgDirection : null, date: m.DateTimeOriginal || m.CreateDate || null, cam: [m.Make, m.Model].filter(Boolean).join(' ') });
+      });
+      render(); var b = api.bboxOf(toFC()); if (b) api.fit(b, 16);
+      // Kamera bilgisi olup konumu olmayan fotoğraf: konum ya hiç kaydedilmemiş ya da cihaz/uygulama tarafından silinmiş
+      var silik = res.filter(function (x, i) { var r = rows[rows.length - res.length + i]; return r && r.lat == null && (r.cam || r.date); }).length;
+      var not = $('#ex-not');
+      if (!silik) { not.hidden = true; return; }
+      not.innerHTML = '<strong>' + silik + ' fotoğrafta kamera bilgisi var ama konum yok.</strong> ' + (ANDROID
+        ? 'Android, galeri ya da fotoğraf seçiciden seçilen fotoğrafların konumunu güvenlik gereği tarayıcıya vermiyor (galeri uygulamanız konumu göstermeye devam eder). Yukarıdaki <b>Dosya yöneticisinden seç</b> düğmesiyle fotoğrafı DCIM/Camera klasöründen seçmeyi deneyin; olmazsa fotoğrafı bilgisayara aktarıp orada açın.'
+        : 'Çekimde konum kaydı kapalı olabilir ya da fotoğraf bir mesajlaşma uygulaması veya düzenleyiciyle aktarılırken konum silinmiş olabilir. Asıl dosyayı (telefonun DCIM klasöründen ya da bilgisayara kabloyla aktarılmış kopyasını) deneyin.');
+      not.hidden = false;
     });
-    h += '<g transform="translate(' + (W - 24) + ',28)"><line x1="0" y1="14" x2="0" y2="-12" stroke="var(--text)" stroke-width="1.4"/><path d="M0,-16 L-5,-6 L5,-6 Z" fill="var(--text)"/><text class="svg-strong" text-anchor="middle" y="28">K</text></g>';
-    $('#ki-svg').innerHTML = h;
   }
-
-  // birim değişince açı girdilerini çevir
-  var last = unit();
-  $('#az-unit').addEventListener('change', function () {
-    var now = unit();
-    ['#t1-t', '#ki-a', '#ki-b'].forEach(function (id) {
-      var v = last === 'grad' ? K.parseNumber(String($(id).value).replace(/\s*(grad|gon|g|ᵍ)\s*$/i, '')) : K.parseAngle($(id).value, 'none');
-      if (!isFinite(v)) return;
-      $(id).value = now === 'grad' ? U.num(v * 400 / 360, 4).replace(/\./g, '') : K.fmtDMS(v * 360 / 400, null, 1);
-    });
-    last = now; t2(); t1(); ki();
-  });
-  $('#t2-run').addEventListener('click', t2); $('#t1-run').addEventListener('click', t1); $('#ki-run').addEventListener('click', ki);
-  // örnek değerler tutarlı olsun: t1 girdisini t2 örneğinden türet
-  var r0 = O.secondTask({ y: 487200, x: 4420800 }, { y: 487262.4, x: 4420812.15 });
-  $('#t1-t').value = U.num(r0.grad, 4).replace(/\./g, ''); $('#t1-s').value = U.num(r0.s, 3).replace(/\./g, '');
-  t2(); t1(); ki();
+  $('#ex-file').addEventListener('change', function (e) { handle(e.target.files); e.target.value = ''; });
+  var ANDROID = /Android/i.test(navigator.userAgent);
+  if (ANDROID) $('#ex-android').hidden = false;
+  $('#ex-file2').addEventListener('change', function (e) { handle(e.target.files); e.target.value = ''; });
+  var drop = $('#ex-drop');
+  ['dragenter', 'dragover'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
+  ['dragleave', 'drop'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
+  drop.addEventListener('drop', function (e) { handle(e.dataTransfer.files); });
+  drop.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#ex-file').click(); } });
+  $('#ex-tab').addEventListener('click', function (e) { var tr = e.target.closest('tr[data-i]'); if (!tr) return; var i = +tr.getAttribute('data-i'); render(i); if (rows[i].lat != null) api.fit([rows[i].lon, rows[i].lat, rows[i].lon, rows[i].lat]); });
+  $('#ex-dl').addEventListener('click', function () { try { var fmt = $('#ex-fmt').value, fc = toFC(), b = api.bboxOf(fc); var r = F.write(fc, 'geo-turef', { format: fmt, crs: fmt === 'shp' ? 'tm-turef-' + K.tmCmFor((b[0] + b[2]) / 2) : 'geo-turef', nameField: 'ad' }, 'fotograf_konumlari'); U.download(r.name, r.data); } catch (e) { $('#ex-err').textContent = e.message; $('#ex-err').hidden = false; } });
+  render();
 }};
 
-(function(){var s=document.getElementById('t-azimut');U.subtabs(s);TOOLS['azimut'].init(s);})();
+(function(){var s=document.getElementById('t-exif');U.subtabs(s);TOOLS['exif'].init(s);})();
