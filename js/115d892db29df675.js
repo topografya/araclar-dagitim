@@ -376,6 +376,7 @@
     api.ilSecte = function () { return !!(opts.ilSec && !api._cizim && map.getZoom() < IL_SEC_Z && map.getLayer('_ilsec-fill')); };
     function ilSecKur(t, yay) {
       var o = t.objects[Object.keys(t.objects)[0]];
+      function g0(f) { return f && f.properties; }
       function halka(ix) { var c = []; ix.forEach(function (i, k) { var a = i < 0 ? yay[~i].slice().reverse() : yay[i]; c = c.concat(k ? a.slice(1) : a); }); return c; }
       var fc = { type: 'FeatureCollection', features: o.geometries.map(function (g) {
         var c = g.type === 'Polygon' ? g.arcs.map(halka) : g.arcs.map(function (p) { return p.map(halka); });
@@ -401,6 +402,7 @@
         // büyük il ya da dar ekranda yakınlaşma il seçim eşiğinin altında kalmasın (yoksa araç tıklamaları açılmaz)
         var cam = map.cameraForBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 30, maxZoom: 11 }) || {};
         map.easeTo({ center: cam.center || [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2], zoom: Math.max(cam.zoom || 0, IL_SEC_Z + 0.2), duration: 800 });
+        if (opts.ilTik) opts.ilTik(ad, g0(tam)); // araç ilin ilçelerini gösterebilsin (OSM Veri İndirme)
       });
     }
     // Yer adı etiketleri (DOM): [{ ad, c: [boylam, enlem], tip: 'il'|'ilce', min, max }]; yalnız görünen alandaki ve yakınlaştırma aralığındakiler çizilir
@@ -512,7 +514,7 @@
       if (!cubuk) return;
       var acik = mode === 'Polygon' || mode === 'LineString'; cubuk.hidden = !acik; if (!acik) return;
       var en = mode === 'Polygon' ? 3 : 2, n = verts.length;
-      cubuk.querySelector('.hc-bilgi').textContent = !n ? (mode === 'Polygon' ? 'Köşelere dokunun' : 'Noktalara dokunun') : n + ' köşe' + (n < en ? ' · en az ' + en : '');
+      cubuk.querySelector('.hc-bilgi').textContent = !n ? (mode === 'Polygon' ? 'Köşelere dokunun · sürükleyerek kaydırın' : 'Noktalara dokunun · sürükleyerek kaydırın') : n + ' köşe' + (n < en ? ' · en az ' + en : ' · sürükleyerek kaydırın');
       cubuk.querySelector('[data-hc="geri"]').disabled = !n; cubuk.querySelector('[data-hc="vazgec"]').disabled = !n;
       cubuk.querySelector('[data-hc="bitir"]').disabled = n < en;
     }
@@ -546,11 +548,18 @@
       // ilk noktaya tıklanınca alanı kapat
       if (mode === 'Polygon' && verts.length >= 3) { var p0 = map.project(verts[0]); if (Math.hypot(p0.x - e.point.x, p0.y - e.point.y) < KAPAT_PX) { finish(); return; } }
       verts.push(c); sketch();
+      // köşe harita kenarına yakınsa harita o yöne biraz kayar: uzun sınırı çizerken haritayı elle kaydırmak gerekmez
+      var cv = map.getCanvas(), W = cv.clientWidth, Hh = cv.clientHeight, pay = Math.min(60, W * 0.08), kx = 0, ky = 0;
+      if (e.point.x < pay) kx = -W * 0.3; else if (e.point.x > W - pay) kx = W * 0.3;
+      if (e.point.y < pay) ky = -Hh * 0.3; else if (e.point.y > Hh - pay) ky = Hh * 0.3;
+      if (kx || ky) map.panBy([kx, ky], { duration: 400 });
     });
     map.on('dblclick', function (e) { if (mode && mode !== 'Point') { e.preventDefault(); if (verts.length && mode === 'LineString') verts.pop(); finish(); } });
     map.on('mousemove', function (e) { if (mode && mode !== 'Point' && verts.length) { hover = [e.lngLat.lng, e.lngLat.lat]; sketch(); } });
     document.addEventListener('keydown', function (e) {
       if (!mode) return;
+      // ok tuşları: çizim sürerken haritayı kaydırır (yazı alanında değilken)
+      if (/^Arrow/.test(e.key) && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { var d = 120; e.preventDefault(); map.panBy(e.key === 'ArrowLeft' ? [-d, 0] : e.key === 'ArrowRight' ? [d, 0] : e.key === 'ArrowUp' ? [0, -d] : [0, d], { duration: 200 }); return; }
       if (e.key === 'Escape') { verts = []; hover = null; sketch(); }
       else if (e.key === 'Enter') finish();
       else if (e.key === 'Backspace' && verts.length && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { e.preventDefault(); verts.pop(); sketch(); }
@@ -585,530 +594,216 @@
   window.HARITA = H;
 })();
 
-
-/* Pafta Bulucu arayüzü */
-(window.TOOLS = window.TOOLS || {}).pafta = { init: function (root) {
+/* Yükseklik karosu okuyucu (tarayıcı): Terrain Tiles terrarium PNG → Float32Array. window.DEMYUKLE
+ * Karolar AWS Açık Veri kovasından doğrudan istenir (sunucumuza yük yok); aynı karo bir kez indirilir.
+ */
+(function () {
   'use strict';
-  var P = window.TA.P, F = window.TA.F, K = window.TA.K, U = window.U, $ = function (s) { return U.$(s, root); };
-  var S = K.SYSTEMS;
-  U.zipper = function (name, data) { var o = {}; o[name] = typeof data === 'string' ? new TextEncoder().encode(data) : data; return F.zip(o); };
-  var st = { mode: 'dosya', fc: null, base: 'pafta', table: null, res: null, point: null, name: null, drawn: false };
-  var DEF_SCALES = ['100000', '50000', '25000', '10000', '5000', '2000', '1000'];
-  var TEXT_H = { '100000': 1200, '50000': 600, '25000': 300, '10000': 150, '5000': 70, '2000': 35, '1000': 18, '500': 9 };
-  var LABEL = {}; P.SCALES.forEach(function (s) { LABEL[s.key] = s.label; });
-
-  // ---------- Ayarlar ----------
-  var fs = $('#pf-scales');
-  P.SCALES.forEach(function (s) {
-    var l = document.createElement('label'); l.innerHTML = '<input type="checkbox" value="' + s.key + '"' + (DEF_SCALES.indexOf(s.key) >= 0 ? ' checked' : '') + '> ' + s.label; fs.appendChild(l);
-    $('#pf-mscale').add(new Option(s.label, s.key));
-  });
-  $('#pf-mscale').insertBefore(new Option('Otomatik', 'auto'), $('#pf-mscale').firstChild); $('#pf-mscale').value = 'auto';
-  function scales() { return U.$$('input:checked', fs).map(function (i) { return i.value; }); }
-  function datum() { return $('#pf-datum').value; }
-  function tol() { var v = K.parseNumber($('#pf-tol').value); return isFinite(v) && v >= 0 ? v : 5; }
-  function datumNote() {
-    $('#pf-datumnote').textContent = datum() === 'ED50'
-      ? 'ED50 seçili: girdi ED50 coğrafi koordinatına dönüştürülerek bölünür (EPSG:1784). Eski (2005 öncesi) haritalar ve HGM topoğrafik paftaları için. Pafta çizgileri haritada gerçek yerinde (WGS84) gösterilir.'
-      : 'TUREF seçili: 2018 yönetmeliğine göre üretilen haritalar. KML, GPX ve GeoJSON (WGS84) verisi doğrudan bu sistemdedir.';
+  var URL_SABLON = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+  var ATIF = 'Yükseklik: <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank" rel="noopener">Terrain Tiles</a> (Mapzen; ' +
+    '<a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md" target="_blank" rel="noopener">kaynaklar</a>: EU-DEM © Copernicus, SRTM ve GMTED2010 USGS, ETOPO1 NOAA)';
+  // İndirilen türev ürünlere yazılan atıf (Tilezen/joerd atıf koşulları; Claude denetimi D3-27)
+  var ATIF_METIN = 'Yükseklik verisi: Terrain Tiles (Mapzen; Amazon Web Services Açık Veri Kaydı). Kaynaklar: EU-DEM - Produced using Copernicus data and information funded by the European Union - EU-DEM layers; ' +
+    'SRTM ve GMTED2010 - U.S. Geological Survey; ETOPO1 - NOAA National Centers for Environmental Information. Ayrıntı: https://github.com/tilezen/joerd/blob/master/docs/attribution.md. Türetilmiş ürün: topografya.com.tr';
+  function ascii(t) { var m = { 'ç': 'c', 'Ç': 'C', 'ğ': 'g', 'Ğ': 'G', 'ı': 'i', 'İ': 'I', 'ö': 'o', 'Ö': 'O', 'ş': 's', 'Ş': 'S', 'ü': 'u', 'Ü': 'U', 'â': 'a', 'î': 'i', 'û': 'u' }; return t.replace(/[^\x20-\x7E]/g, function (c) { return m[c] || '?'; }); }
+  function xmlEsc(t) { return t.replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); }
+  // ad uzantısına göre atıf ekler: GeoJSON "attribution" üyesi, KML <description>, DXF 999 açıklama satırları, ZIP içine BENIOKU.txt
+  function atifEkle(ad, veri) {
+    var F = window.TA.F, enc = new TextEncoder(), dec = new TextDecoder('utf-8');
+    if (/\.(geo)?json$/i.test(ad)) { var o = JSON.parse(typeof veri === 'string' ? veri : dec.decode(veri)); o.attribution = ATIF_METIN; return JSON.stringify(o); }
+    if (/\.kml$/i.test(ad)) { var k = typeof veri === 'string' ? veri : dec.decode(veri); return k.replace(/<Document>/, '<Document><description>' + xmlEsc(ATIF_METIN) + '</description>'); }
+    if (/\.dxf$/i.test(ad)) { var on = enc.encode('999\r\n' + ascii(ATIF_METIN).replace(/(.{1,240})(\s|$)/g, '$1\r\n999\r\n').replace(/\r\n999\r\n$/, '\r\n')), u = typeof veri === 'string' ? enc.encode(veri) : veri, r = new Uint8Array(on.length + u.length); r.set(on); r.set(u, on.length); return r; }
+    if (/\.zip$/i.test(ad)) { var z = F.unzip(veri); z['BENIOKU.txt'] = enc.encode(ATIF_METIN.replace(/\. /g, '.\r\n') + '\r\n'); return F.zip(z); }
+    return veri;
   }
-  datumNote();
-
-  // kaynak ve çıktı sistemi listeleri
-  var ORDER = ['geo-turef'].concat(K.TM_CMS.map(function (c) { return 'tm-turef-' + c; }), K.UTM_ZONES.map(function (z) { return 'utm-wgs84-' + z; }), ['geo-ed50'],
-    K.TM_CMS.map(function (c) { return 'tm-ed50-' + c; }), K.UTM_ZONES.map(function (z) { return 'utm-ed50-' + z; }));
-  function label(id) { var s = S[id]; return s.kind === 'geo' ? (s.datum === 'ED50' ? 'Coğrafi – ED50' : 'Coğrafi – WGS84 / TUREF') : s.label; }
-  ORDER.forEach(function (id) { $('#pf-src').add(new Option(label(id), id)); $('#pf-ksys').add(new Option(label(id), id)); });
-  function fillExpCrs() {
-    var sel = $('#pf-ecrs'), prev = sel.value; sel.innerHTML = '';
-    sel.add(new Option('Otomatik: ' + (datum() === 'ED50' ? 'ED50' : 'ITRF96') + ' 3° TM (paftanın dilimi)', 'auto-tm'));
-    sel.add(new Option('Otomatik: ' + (datum() === 'ED50' ? 'ED50' : 'WGS84') + ' UTM', 'auto-utm'));
-    ORDER.forEach(function (id) { sel.add(new Option(label(id), id)); });
-    sel.value = prev || 'auto-tm';
+  var onbellek = {}, kuyruk = [], aktif = 0, ES = 8, sayac = { istenen: 0, gelen: 0 };
+  function sira() {
+    while (aktif < ES && kuyruk.length) {
+      var is = kuyruk.shift(); aktif++;
+      is().then(function () { aktif--; sira(); }, function () { aktif--; sira(); });
+    }
   }
-  fillExpCrs();
-
-  function err(m) { var e = $('#pf-err'); e.textContent = m || ''; e.hidden = !m; }
-  function warn(items) { var el = $('#pf-warn'); el.innerHTML = items.map(function (x) { return '<li>' + U.esc(x) + '</li>'; }).join(''); el.hidden = !items.length; }
-  function m2(v) { return v >= 1e6 ? U.num(v / 1e6, 3) + ' km²' : v >= 1e4 ? U.num(v, 0) + ' m² (' + U.num(v / 1e4, 2) + ' ha)' : U.num(v, 2) + ' m²'; }
-  function mLen(v) { return v >= 1000 ? U.num(v / 1000, 3) + ' km' : U.num(v, 2) + ' m'; }
-  function featName(f, i) { var p = f && f.properties || {}; var n = p.name || p.Name || p.ad || p.AD || p.adi || p.parsel || p.PARSEL || p.ada_parsel || p.label; return n != null && n !== '' ? String(n) : 'Detay ' + (i + 1); }
-  function nameBtn(n) { return '<button type="button" class="pf-n" data-open="' + U.esc(n) + '">' + U.esc(n) + '</button>'; }
-
-  // ---------- Harita ----------
-  var api = window.HARITA.create($('#pf-map'), { center: [35.2, 39.0], zoom: 5, turkiye: true });
-  // "Haritadaki ağ" seçicisi harita denetimi olarak altlık seçicinin altına; ardından opaklık
-  (function () { var el = $('.pf-maptools'); if (el) { el.classList.add('maplibregl-ctrl'); api.map.addControl({ onAdd: function () { return el; }, onRemove: function () { el.remove(); } }, 'top-left'); } })();
-  api.saydamlik(['pf-ag', 'pf-detay']); // tematik katman opaklığı
-  var markers = [];
-  function clearLabels() { markers.forEach(function (m) { m.remove(); }); markers = []; }
-  // Etiket: pafta merkezi görünmeyebilir; odak noktası (detayın merkezi) varsa paftanın ona en yakın iç noktasına konur
-  // Pafta adları: her paftanın ortasına, sığdığı kadarıyla. Hücre tam adı alacak kadar genişse tam ad; değilse
-  // bütün paftalarda ortak olan baş kısım atılıp kalan son ekler (…-a-3-b) yazılır, ortak kısım haritanın altında bir kez
-  // gösterilir; ek de sığmıyorsa ad yazılmaz (çakışma olmaz). Yakınlaştırınca yeniden hesaplanır.
-  var lblList = [];
-  function ortakOnek(ns) {
-    if (ns.length < 2) return '';
-    var a = ns[0].split('-'), k = a.length;
-    ns.forEach(function (n) { var b = n.split('-'), i = 0; while (i < k && i < b.length - 1 && a[i] === b[i]) i++; k = i; });
-    return k ? a.slice(0, k).join('-') : '';
-  }
-  function yerlestir() {
-    if (!api.map) return;
-    var CH = 6.9, PAD = 12, onek = ortakOnek(lblList.map(function (x) { return x.n; })), kisaldi = false;
-    lblList.forEach(function (x) {
-      var p0 = api.map.project([x.b[0], x.b[3]]), p1 = api.map.project([x.b[2], x.b[1]]), w = Math.abs(p1.x - p0.x), h = Math.abs(p1.y - p0.y);
-      var kisa = onek && x.n.length > onek.length ? '…' + x.n.slice(onek.length) : x.n, t = '';
-      if (h >= 22 && w >= x.n.length * CH + PAD) t = x.n; else if (h >= 18 && w >= kisa.length * CH + PAD) { t = kisa; kisaldi = kisaldi || kisa !== x.n; }
-      x.el.textContent = t; x.el.style.display = t ? '' : 'none'; x.el.title = x.n;
+  function cozumle(blob) {
+    return createImageBitmap(blob).then(function (bm) {
+      var c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(256, 256) : Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+      var x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(bm, 0, 0);
+      return window.TA.DEM.decodeTerrarium(x.getImageData(0, 0, 256, 256).data);
     });
-    var not = $('#pf-lblnot'); if (not) { not.hidden = !kisaldi; not.textContent = kisaldi ? 'Haritada adlar kısaltıldı; baştaki ortak kısım: ' + onek + ' (tam ad için yakınlaştırın).' : ''; }
   }
-  api.ready.then(function () { api.map.on('zoomend', yerlestir); api.map.on('resize', yerlestir); });
-  api.ipucu(['pf-ag-fill'], function (p) { return p.n ? { ad: String(p.n), alt: 'Pafta', satirlar: +p.sec === 1 ? ['Detayınız bu paftaya düşüyor'] : [] } : null; }); // ortak bilgi kutusu
-  function drawSheets(list, hl) {
-    clearLabels(); lblList = [];
-    var feats = list.map(function (n) { var f = P.sheetFeature(n, datum()); f.properties = { n: n, sec: hl && hl.indexOf(n) >= 0 ? 1 : 0 }; return f; });
-    api.setData('pf-ag', { type: 'FeatureCollection', features: feats }, { line: U.cssVar('--text'), width: 1.3, fillOpacity: 0.12, fillExpr: ['case', ['==', ['get', 'sec'], 1], '#F2A900', 'rgba(255,255,255,0.01)'] });
-    if (list.length > 150) { yerlestir(); return; }
-    api.ready.then(function () {
-      feats.forEach(function (f) {
-        var r = f.geometry.coordinates[0], x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-        r.forEach(function (c) { x0 = Math.min(x0, c[0]); x1 = Math.max(x1, c[0]); y0 = Math.min(y0, c[1]); y1 = Math.max(y1, c[1]); });
-        var el = document.createElement('div'); el.className = 'pf-lbl' + (f.properties.sec ? ' on' : '');
-        markers.push(new maplibregl.Marker({ element: el }).setLngLat([(x0 + x1) / 2, (y0 + y1) / 2]).addTo(api.map));
-        lblList.push({ n: f.properties.n, el: el, b: [x0, y0, x1, y1] });
+  function getTile(z, x, y) {
+    var k = z + '/' + x + '/' + y;
+    if (!onbellek[k]) {
+      sayac.istenen++;
+      onbellek[k] = new Promise(function (res, rej) {
+        kuyruk.push(function () {
+          return fetch(URL_SABLON.replace('{z}', z).replace('{x}', x).replace('{y}', y), { mode: 'cors' })
+            .then(function (r) { if (r.status === 404) return null; if (!r.ok) throw new Error('Yükseklik karosu alınamadı (' + r.status + ')'); return r.blob().then(cozumle); })
+            .then(function (t) { sayac.gelen++; if (D.ilerleme) D.ilerleme(sayac); res(t); }, function (e) { delete onbellek[k]; sayac.gelen++; if (D.ilerleme) D.ilerleme(sayac); rej(e); });
+        });
+        sira();
       });
-      yerlestir();
-    });
-  }
-  function drawDetail(fc) { api.setData('pf-detay', fc || { type: 'FeatureCollection', features: [] }, { color: '#F2A900', line: '#8A2B00', width: 2, fillOpacity: 0.35, radius: 5 }); }
-
-  // çizim
-  var drawer = window.HARITA.drawer(api, function (feat) {
-    var fc = st.fc || { type: 'FeatureCollection', features: [] }; // çizimler haritadaki parsellere eklenir
-    feat.properties = { ad: feat.geometry.type === 'Point' ? 'Nokta ' + (noktaSay(fc) + 1) : (feat.geometry.type === 'Polygon' ? 'Çizilen alan ' : 'Çizilen çizgi ') + (fc.features.length + 1) };
-    fc.features.push(feat); st.fc = fc; st.drawn = true; st.base = 'cizim';
-    if (feat.geometry.type !== 'Point') setDraw(null);
-    $('#pf-srcw').hidden = true; warn([]); runFile(false);
-    // uzaktan konan noktaya yaklaşılır (paftası görünsün)
-    if (feat.geometry.type === 'Point' && api.map.getZoom() < 14) { var c = feat.geometry.coordinates; api.map.easeTo({ center: c, zoom: 15, duration: 1000 }); }
-  });
-  function noktaSay(fc) { return fc ? fc.features.filter(function (f) { return f.geometry && f.geometry.type === 'Point'; }).length : 0; }
-  function setDraw(m) {
-    drawer.setMode(m); $('#pf-drawhint').hidden = !m;
-    $('#pf-drawhint').textContent = m === 'Point' ? 'Haritaya dokundukça nokta eklenir; her noktanın paftaları aşağıda listelenir. Bitince Nokta ekle düğmesine yeniden basın.' : 'Köşelere tıklayın; bitirmek için ilk noktaya tıklayın ya da çift tıklayın (Enter). Esc iptal eder.';
-    U.$$('[data-draw]', root).forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.draw === m ? 'true' : 'false'); });
-  }
-  U.$$('[data-draw]', root).forEach(function (b) { b.addEventListener('click', function () { if (st.mode !== 'dosya') return; setDraw(drawer.mode === b.dataset.draw ? null : b.dataset.draw); }); });
-
-  // ---------- Dosya ----------
-  var drop = $('#pf-drop');
-  ['dragenter', 'dragover'].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
-  ['dragleave', 'drop'].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
-  drop.addEventListener('drop', function (e) { e.stopPropagation(); root.classList.remove('pf-surukle'); handleFiles(e.dataTransfer.files); });
-  // Dosya aracın herhangi bir yerine (harita dahil) bırakılabilir: sekme Dosya'ya geçer
-  var surSay = 0;
-  root.addEventListener('dragenter', function (e) { if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0) { e.preventDefault(); surSay++; root.classList.add('pf-surukle'); } });
-  root.addEventListener('dragover', function (e) { if (root.classList.contains('pf-surukle')) e.preventDefault(); });
-  root.addEventListener('dragleave', function () { if (--surSay <= 0) { surSay = 0; root.classList.remove('pf-surukle'); } });
-  root.addEventListener('drop', function (e) {
-    if (!e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); surSay = 0; root.classList.remove('pf-surukle');
-    if (st.mode !== 'dosya') U.$('.subtabs[data-group="pf"]', root)._select('dosya');
-    handleFiles(e.dataTransfer.files);
-  });
-  drop.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#pf-file').click(); } });
-  $('#pf-file').addEventListener('change', function (e) { handleFiles(e.target.files); e.target.value = ''; });
-  function handleFiles(list) {
-    var files = Array.prototype.slice.call(list || []); if (!files.length) return;
-    err(''); setDraw(null);
-    Promise.all(files.map(function (f) { return f.arrayBuffer().then(function (b) { return { name: f.name, data: new Uint8Array(b) }; }); })).then(function (arr) {
-      var main = arr.filter(function (x) { return /\.(shp|kml|kmz|geojson|json|gpx|dxf|csv|txt|tsv|ncn|wkt|zip)$/i.test(x.name); })[0] || arr[0];
-      st.base = main.name.replace(/\.[^.]+$/, '').replace(/^.*[\\/]/, '') || 'pafta';
-      ingest(F.readFiles(arr), st.base);
-    }).catch(function (e) { err('Dosya okunamadı: ' + (e.message || e)); });
-  }
-  // Birden çok parsel: yeni dosya ya da çizim haritadakilere eklenir (st.onceki, WGS84); "Temizle" hepsini kaldırır
-  function adlandir(fc, ad) { (fc.features || []).forEach(function (f, i) { f.properties = f.properties || {}; if (!f.properties.ad && !f.properties.name) f.properties.ad = ad + (fc.features.length > 1 ? ' ' + (i + 1) : ''); }); return fc; }
-  function ingest(r, adi) {
-    st.onceki = st.fc && st.fc.features && st.fc.features.length ? st.fc : null; st.yeniAd = adi || 'Parsel';
-    st.drawn = false; st.table = null; $('#pf-tbl').hidden = true;
-    warn(r.warnings || []);
-    if (r.table) {
-      st.table = r.table;
-      var opts = '<option value="-1">—</option>' + r.table.header.map(function (h, i) { return '<option value="' + i + '">' + U.esc(h) + '</option>'; }).join('');
-      $('#pf-ca').innerHTML = opts; $('#pf-cb').innerHTML = opts; $('#pf-ca').value = r.table.guess.a; $('#pf-cb').value = r.table.guess.b;
-      $('#pf-tbl').hidden = false; $('#pf-srcw').hidden = false;
-      $('#pf-src').value = r.table.guess.geo ? 'geo-turef' : ($('#pf-src').value && S[$('#pf-src').value].kind === 'proj' ? $('#pf-src').value : 'tm-turef-33');
-      $('#pf-srcnote').textContent = r.table.guess.geo ? 'Değerler coğrafi koordinat gibi görünüyor.' : 'Projeksiyon koordinatı: 3° TM orta meridyenini ve datumu denetleyin.';
-      applyTable(); return;
     }
-    st.fc = r.fc; st.srcFc = r.fc;
-    $('#pf-src').value = r.crs; $('#pf-srcw').hidden = !!(r.crsSure && S[r.crs].kind === 'geo' && /KML|KMZ|GPX|GeoJSON/.test(r.format));
-    $('#pf-srcnote').textContent = r.crsSure ? r.format + ' dosyasından algılandı.' : 'Tahmin edildi; dosyanın sistemini bilmiyorsanız denetleyin (ör. 3° TM orta meridyeni).';
-    reprojectAndRun();
+    return onbellek[k];
   }
-  function applyTable() {
-    var t = st.table; if (!t) return;
-    var cols = { a: +$('#pf-ca').value, b: +$('#pf-cb').value, z: -1, wkt: -1, geo: S[$('#pf-src').value].kind === 'geo' };
-    if (cols.a < 0 || cols.b < 0) { err('Koordinat sütunlarını seçin.'); return; }
-    var r = F.tableToFC(t, cols);
-    if (!r.fc.features.length) { err('Seçilen sütunlarda okunabilir koordinat yok.'); return; }
-    warn(r.skipped.length ? [r.skipped.length + ' satır okunamadı (satır ' + r.skipped.slice(0, 10).join(', ') + (r.skipped.length > 10 ? '…' : '') + ').'] : []);
-    st.srcFc = r.fc; reprojectAndRun();
-  }
-  $('#pf-capply').addEventListener('click', applyTable);
-  $('#pf-src').addEventListener('change', function () { if (st.table) applyTable(); else if (st.srcFc) reprojectAndRun(); });
-  function reprojectAndRun() {
-    err('');
-    try {
-      var yeni = adlandir($('#pf-src').value === 'geo-turef' ? st.srcFc : F.reproject(st.srcFc, $('#pf-src').value, 'geo-turef'), st.yeniAd || 'Parsel');
-      st.fc = st.onceki ? { type: 'FeatureCollection', features: st.onceki.features.concat(yeni.features) } : yeni;
-    }
-    catch (e) { err('Koordinat dönüşümü yapılamadı: ' + e.message); return; }
-    runFile(true);
-  }
-  function runFile(fit) {
-    if (!st.fc) return;
-    err('');
-    var sc = scales(); if (!sc.length) { err('En az bir ölçek seçin.'); return; }
-    try { st.res = P.intersect(st.fc, { scales: sc, datum: datum(), tolerance: tol(), limit: 3000 }); }
-    catch (e) { st.res = null; $('#pf-out').innerHTML = ''; $('#pf-exp').hidden = true; drawDetail(st.fc); err(e.message); return; }
-    $('#pf-temizle').hidden = false;
-    drawDetail(st.fc); renderFile(); mapGrid();
-    if (fit) { var b = api.bboxOf(st.fc); if (b) api.fit(b, 16); }
-    fillScope();
-  }
-  function renderFile() {
-    var r = st.res, t = r.totals, h = [];
-    var parts = [t.features + ' detay']; if (t.area) parts.push('alan ' + m2(t.area)); if (t.length) parts.push('uzunluk ' + mLen(t.length)); if (t.points) parts.push(t.points + ' nokta');
-    h.push('<div class="result-head"><span class="eyebrow">Girdi · ' + (datum() === 'ED50' ? 'ED50 paftaları' : 'TUREF paftaları') + '</span><span class="big">' + parts.join(' · ') + '</span><span class="meta">Alanlar elipsoit üzerinde jeodezik olarak hesaplanmıştır. Pafta adına tıklayarak köşe koordinatlarını ve komşularını görün.</span></div>');
-    var ust = [];
-    if (t.features > 1) {
-      // detay başına pafta listesi (en ince ölçek)
-      var fin = r.scales.filter(function (s) { return !s.skipped; }).slice(-1)[0];
-      if (fin) {
-        var rows = st.fc.features.map(function (f, i) { return { i: i, n: featName(f, i), list: fin.sheets.filter(function (x) { return x.features.indexOf(i) >= 0; }).map(function (x) { return x.name; }) }; }).filter(function (x) { return x.list.length; });
-        ust.push('<details class="pf-det" open><summary>Detay başına paftalar (' + fin.label + ')</summary><div class="scroll"><table class="t"><thead><tr><th>Detay</th><th>Paftalar</th></tr></thead><tbody>' +
-          rows.slice(0, 500).map(function (x) { return '<tr><td>' + U.esc(x.n) + '</td><td class="m">' + x.list.map(nameBtn).join(' ') + '</td></tr>'; }).join('') + '</tbody></table></div>' + (rows.length > 500 ? '<p class="hint">İlk 500 detay gösterildi; tamamı için CSV indirin.</p>' : '') + '</details>');
-      }
-    }
-    h.push(ust.join(''));
-    // ölçeklere göre paftalar, alan ve paylar: açılıp kapanabilir (birden çok parselde liste uzar)
-    h.push('<details class="pf-olcekler" open><summary>Ölçeklere göre paftalar, alan ve paylar</summary>');
-    r.scales.forEach(function (s) {
-      if (s.skipped) { h.push('<div class="card"><h3 class="pf-h">' + s.label + '</h3><p class="hint">' + U.esc(s.skipped) + '</p></div>'); return; }
-      var names = s.sheets.map(function (x) { return x.name; });
-      h.push('<div class="pf-scale"><div class="pf-sh"><h3 class="pf-h">' + s.label + '</h3><span class="meta">' + s.sheets.length + ' pafta</span>' + U.copyBtn(names.join('\n')) + '</div><div class="scroll"><table class="t"><thead><tr><th>Pafta</th>' +
-        (t.area ? '<th class="num">Alan</th><th class="num">Pay</th>' : '') + (t.length ? '<th class="num">Uzunluk</th>' + (t.area ? '' : '<th class="num">Pay</th>') : '') + (t.points ? '<th class="num">Nokta</th>' : '') + '<th></th></tr></thead><tbody>');
-      s.sheets.forEach(function (x) {
-        var note = x.nearEdge ? '<span class="badge no" title="Detay bu paftaya en fazla ' + U.num(x.depth, 1) + ' m giriyor">kenarda ' + U.num(x.depth, 1) + ' m</span>' : '';
-        h.push('<tr' + (x.nearEdge ? '' : '') + '><td class="m">' + nameBtn(x.name) + '</td>' +
-          (t.area ? '<td class="num">' + (x.area ? m2(x.area) : '—') + '</td><td class="num">' + (x.area ? U.num(x.share, x.share < 1 ? 3 : 2) + ' %' : '—') + '</td>' : '') +
-          (t.length ? '<td class="num">' + (x.length ? mLen(x.length) : '—') + '</td>' + (t.area ? '' : '<td class="num">' + U.num(x.share, 2) + ' %</td>') : '') +
-          (t.points ? '<td class="num">' + (x.points || '—') + '</td>' : '') + '<td>' + note + '</td></tr>');
+  var D = {
+    ATIF: ATIF, ATIF_METIN: ATIF_METIN, ATIF_ASCII: ascii(ATIF_METIN), atifEkle: atifEkle, getTile: getTile, ilerleme: null,
+    // bbox için mozaik; maxPx ile yakınlık sınırlanır. Önizleme ortamında dış kaynak kapalıysa anlaşılır hata verir.
+    mozaik: function (bbox, maxPx, z) {
+      var DEM = window.TA.DEM; sayac.istenen = 0; sayac.gelen = 0;
+      var zz = z || DEM.zoomSec(bbox, maxPx || 1.5e6, 64);
+      return DEM.mozaik(bbox, zz, getTile).then(function (m) {
+        var bos = 0; for (var i = 0; i < m.data.length; i += 97) if (!isFinite(m.data[i])) bos++;
+        if (bos > m.data.length / 97 * 0.98) throw new Error(window.TOPO_BASEMAP === 'offline' ? 'Yükseklik verisi bu önizlemede yüklenemiyor (dış kaynaklar kapalı); sitede ve yerel pakette çalışır.' : 'Yükseklik verisi alınamadı; bağlantınızı denetleyip yeniden deneyin.');
+        return m;
       });
-      h.push('</tbody></table></div>');
-      if (s.edgeWarn && s.edgeWarn.length) {
-        h.push('<ul class="warnlist">' + s.edgeWarn.slice(0, 20).map(function (w) { return '<li>' + U.esc(featName(st.fc.features[w.feature], w.feature)) + ' tamamen ' + U.esc(w.sheet) + ' paftasında, ancak pafta çizgisine ' + U.num(w.distance, 2) + ' m. Konum belirsizliği bundan büyükse komşu paftayı da denetleyin.</li>'; }).join('') + (s.edgeWarn.length > 20 ? '<li>… ' + (s.edgeWarn.length - 20) + ' detay daha</li>' : '') + '</ul>');
-      }
-      h.push('</div>');
-    });
-    h.push('</details>');
-    $('#pf-out').innerHTML = h.join('');
-    $('#pf-exp').hidden = false;
-  }
-  function mapGrid() {
-    if (!st.res) return;
-    var avail = st.res.scales.filter(function (s) { return !s.skipped && s.sheets.length; }), v = $('#pf-mscale').value, pick = null;
-    if (v !== 'auto') pick = avail.filter(function (s) { return s.scale === v; })[0];
-    if (!pick) { pick = avail.filter(function (s) { return s.sheets.length <= 40; }).slice(-1)[0] || avail[0]; }
-    if (!pick) { drawSheets([]); return; }
-    var bb = st.res.bbox, foc = bb ? (datum() === 'ED50' ? P.fromDatum('ED50')([(bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2]) : [(bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2]) : null;
-    drawSheets(pick.sheets.map(function (x) { return x.name; }), pick.sheets.filter(function (x) { return !x.nearEdge; }).map(function (x) { return x.name; }), foc);
-  }
-  $('#pf-mscale').addEventListener('change', function () { if (st.mode === 'dosya') mapGrid(); else if (st.mode === 'koord' && st.point) runPoint(false); });
-  $('#pf-temizle').addEventListener('click', function () { st.fc = null; st.onceki = null; st.srcFc = null; st.res = null; st.drawn = false; st.table = null; setDraw(null); drawDetail(null); drawSheets([]); $('#pf-out').innerHTML = ''; $('#pf-exp').hidden = true; $('#pf-temizle').hidden = true; $('#pf-srcw').hidden = true; $('#pf-tbl').hidden = true; warn([]); err(''); });
-  $('#pf-ornek').addEventListener('click', function () {
-    // pafta köşesine düşen örnek parsel (G25-d-01-d / -c / G25-d-06-a / -b birleşimi)
-    var c = [30.525, 40.70], dx = 0.0011, dy = 0.0008;
-    st.srcFc = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: { ad: 'Örnek parsel 101/5' }, geometry: { type: 'Polygon', coordinates: [[[c[0] - dx * 1.3, c[1] - dy * 0.7], [c[0] + dx * 0.4, c[1] - dy * 1.1], [c[0] + dx * 0.9, c[1] + dy * 0.2], [c[0] + dx * 0.2, c[1] + dy * 1.0], [c[0] - dx * 1.0, c[1] + dy * 0.8], [c[0] - dx * 1.3, c[1] - dy * 0.7]]] } }] };
-    st.onceki = null; st.table = null; st.drawn = false; $('#pf-tbl').hidden = true; $('#pf-src').value = 'geo-turef'; $('#pf-srcw').hidden = true; warn([]); st.base = 'ornek_parsel';
-    reprojectAndRun();
-  });
+    }
+  };
+  window.DEMYUKLE = D;
+})();
 
-  // ---------- Koordinat ----------
-  function kLabels() {
-    var geo = S[$('#pf-ksys').value].kind === 'geo';
-    $('#pf-k1l').firstChild.textContent = geo ? 'Enlem' : 'Y (sağa değer)';
-    $('#pf-k2l').firstChild.textContent = geo ? 'Boylam' : 'X (yukarı değer)';
-    $('#pf-k1').placeholder = geo ? '40°42\'30" ya da 40,7083' : '500 000,00';
-    $('#pf-k2').placeholder = geo ? '30°30\'30" ya da 30,5083' : '4 506 000,00';
+/* Arazi araçları ortak arayüz yardımcıları. window.ARAZI */
+(function () {
+  'use strict';
+  var A = {};
+  // Alan seçimi: [data-alan="cokgen"] çokgen çiz, [data-alan="gorunur"] görünür alan, [data-alan="temizle"].
+  // onSec({ ring: [[lon, lat]…] kapalı, bbox }) çağrılır.
+  A.alanSecici = function (api, root, onSec, opts) {
+    opts = opts || {};
+    var U = window.U, durum = { ring: null };
+    var dr = window.HARITA.drawer(api, function (f) {
+      basili(null); dr.setMode(null);
+      sec(f.geometry.coordinates[0]);
+    });
+    function basili(m) { U.$$('[data-alan]', root).forEach(function (b) { if (b.dataset.alan === 'cokgen') b.setAttribute('aria-pressed', m === 'cokgen' ? 'true' : 'false'); }); }
+    function sec(ring) {
+      var b = [Infinity, Infinity, -Infinity, -Infinity]; ring.forEach(function (c) { b[0] = Math.min(b[0], c[0]); b[1] = Math.min(b[1], c[1]); b[2] = Math.max(b[2], c[0]); b[3] = Math.max(b[3], c[1]); });
+      durum.ring = ring; durum.bbox = b;
+      api.setData('alan', { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } }] }, { fillOpacity: 0, width: 2, dash: [3, 2] });
+      onSec(durum);
+    }
+    U.$$('[data-alan]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var t = b.dataset.alan;
+        if (t === 'cokgen') { var acik = dr.mode === 'Polygon'; dr.setMode(acik ? null : 'Polygon'); basili(acik ? null : 'cokgen'); }
+        else if (t === 'gorunur') {
+          dr.setMode(null); basili(null);
+          var bb = api.map.getBounds(), w = bb.getWest(), s = bb.getSouth(), e = bb.getEast(), n = bb.getNorth();
+          // kenarlardan %4 içeri: seçim çerçevesi görünsün
+          var dx = (e - w) * 0.04, dy = (n - s) * 0.04; w += dx; e -= dx; s += dy; n -= dy;
+          sec([[w, s], [e, s], [e, n], [w, n], [w, s]]);
+        } else if (t === 'temizle') { dr.setMode(null); basili(null); durum.ring = null; api.remove('alan'); if (opts.onTemizle) opts.onTemizle(); }
+      });
+    });
+    durum.sec = sec; durum.drawer = dr;
+    return durum;
+  };
+  // Mozaik ızgarasından renkli görüntü (data URL). renk(k) → [r, g, b, a] ya da null (saydam)
+  A.resim = function (m, renk) {
+    var c = document.createElement('canvas'); c.width = m.w; c.height = m.h;
+    var x = c.getContext('2d'), im = x.createImageData(m.w, m.h), d = im.data;
+    for (var k = 0; k < m.w * m.h; k++) { var r = renk(k); if (!r) continue; d[k * 4] = r[0]; d[k * 4 + 1] = r[1]; d[k * 4 + 2] = r[2]; d[k * 4 + 3] = r[3] == null ? 255 : r[3]; }
+    x.putImageData(im, 0, 0);
+    return c.toDataURL('image/png');
+  };
+  A.hex = function (h) { var n = parseInt(h.slice(1), 16); return [n >> 16, n >> 8 & 255, n & 255]; };
+  // Alan için uygun 3° TM orta meridyeni
+  A.tmCm = function (lon) { var cms = window.TA.K.TM_CMS, b = cms[0]; cms.forEach(function (c) { if (Math.abs(lon - c) < Math.abs(lon - b)) b = c; }); return b; };
+  A.ilerleme = function (el) { window.DEMYUKLE.ilerleme = function (s) { el.textContent = 'Yükseklik verisi yükleniyor: ' + s.gelen + ' / ' + s.istenen + ' karo'; }; };
+  A.alanYaz = function (m2) { var U = window.U; return m2 >= 1e6 ? U.num(m2 / 1e6, 3) + ' km²' : U.num(m2 / 1e4, 2) + ' ha'; };
+  // Çokgen için en çok alan (km²): veri ~15 m piksel; büyük alanlarda yakınlık düşer, uyarı verilir
+  A.MAX_KM2 = 2500;
+  window.ARAZI = A;
+})();
+
+/* Eğim ve Bakı Haritası arayüzü */
+(window.TOOLS = window.TOOLS || {}).egim = { init: function (root) {
+  'use strict';
+  var DEM = window.TA.DEM, GT = window.TA.GT, GD = window.TA.GD, K = window.TA.K, U = window.U, AR = window.ARAZI, Y = window.DEMYUKLE, $ = function (s) { return U.$(s, root); };
+  var api = window.HARITA.create($('#eg-map'), { center: [35.2, 39.1], zoom: 5, turkiye: true, ilSec: true });
+  api.ekAtif(Y.ATIF);
+  var st = { m: null, eb: null, yuzde: null, msk: null, alan: null };
+  var YONLER = [['Kuzey', '#E8443A'], ['Kuzeydoğu', '#F59A23'], ['Doğu', '#F2D43D'], ['Güneydoğu', '#7BC043'], ['Güney', '#2BB5A8'], ['Güneybatı', '#3A8FD9'], ['Batı', '#3B4CC0'], ['Kuzeybatı', '#B04CC8']];
+  var DUZ = ['Düz (eğim < %1)', '#BDBDBD'];
+  function err(m) { var e = $('#eg-err'); e.textContent = m || ''; e.hidden = !m; }
+  AR.ilerleme($('#eg-durum'));
+  function sinirlar() {
+    var v = $('#eg-sin').value.split(/[;\s]+|,(?=\s)|,$/).map(function (x) { return K.parseNumber(x.replace(/^,|,$/g, '')); }).filter(function (x) { return isFinite(x); });
+    // sıfır/negatif sınır hatadır; sırasız ya da yinelenen sınırlar sıralanıp tekilleştirilir ve kullanıcıya bildirilir (D3-26)
+    if (v.some(function (x) { return x <= 0; })) throw new Error('Eğim sınıf sınırları sıfırdan büyük olmalı (ilk sınıf zaten %0\'dan başlar).');
+    var once = v.join(' ');
+    v = v.slice().sort(function (a, b) { return a - b; }).filter(function (x, i, a) { return i === 0 || x > a[i - 1]; });
+    if (v.join(' ') !== once) U.toast('Sınıf sınırları artan sıraya dizildi: ' + v.map(function (x) { return U.num(x, x % 1 ? 1 : 0); }).join(', '));
+    if (!v.length) throw new Error('Eğim sınıf sınırlarını virgül ya da boşlukla ayırarak artan sırada yazın (ör. 2, 5, 10, 15).');
+    if (v.length > 12) throw new Error('En çok 12 sınır girilebilir.');
+    return [0].concat(v, [Infinity]);
   }
-  $('#pf-ksys').addEventListener('change', function () { var p = st.point; kLabels(); if (p) setInputs(p); });
-  kLabels();
-  function setInputs(g) {
-    var id = $('#pf-ksys').value, s = S[id];
-    if (s.kind === 'geo') { var q = id === 'geo-turef' ? g : K.transform('geo-turef', id, g); $('#pf-k1').value = U.plain(q.lat, 7).replace('.', ','); $('#pf-k2').value = U.plain(q.lon, 7).replace('.', ','); }
-    else { var p = K.transform('geo-turef', id, g); $('#pf-k1').value = U.plain(p.y, 2).replace('.', ','); $('#pf-k2').value = U.plain(p.x, 2).replace('.', ','); }
+  // yeşilden kırmızıya sıralı renkler
+  function rampa(n) {
+    var dur = [[26, 152, 80], [145, 207, 96], [217, 239, 139], [254, 224, 139], [252, 141, 89], [215, 48, 39], [127, 0, 0]];
+    return Array.from({ length: n }, function (_, i) { var t = n === 1 ? 0 : i / (n - 1) * (dur.length - 1), a = Math.floor(t), b = Math.min(dur.length - 1, a + 1), f = t - a; return dur[a].map(function (c, j) { return Math.round(c + (dur[b][j] - c) * f); }); });
   }
-  function readInputs() {
-    var id = $('#pf-ksys').value, s = S[id], a, b;
-    if (s.kind === 'geo') { a = K.parseAngle($('#pf-k1').value, 'lat'); b = K.parseAngle($('#pf-k2').value, 'lon'); if (!isFinite(a) || !isFinite(b)) throw new Error('Enlem ve boylamı derece (40,7083) ya da derece-dakika-saniye (40°42\'30") olarak girin.'); return id === 'geo-turef' ? { lat: a, lon: b } : K.transform(id, 'geo-turef', { lat: a, lon: b }); }
-    a = K.parseNumber($('#pf-k1').value); b = K.parseNumber($('#pf-k2').value);
-    if (!isFinite(a) || !isFinite(b)) throw new Error('Y ve X değerlerini metre olarak girin.');
-    if (a > 1e6 || b < 3e6) throw new Error('Y (sağa, ~200 000–800 000) ile X (yukarı, ~4 000 000–4 700 000) yer değiştirmiş olabilir.');
-    return K.transform(id, 'geo-turef', { y: a, x: b });
-  }
-  function runPoint(fit) {
+  function yonSinifi(az) { return Math.floor(((az + 22.5) % 360) / 45); }
+  var secim = AR.alanSecici(api, root, function (d) {
+    var km2 = GD.polygonGeodesic(d.ring).area / 1e6;
+    if (km2 > AR.MAX_KM2) { err('Seçilen alan ' + U.num(km2, 0) + ' km²; en çok ' + U.num(AR.MAX_KM2, 0) + ' km² seçin.'); return; }
+    hesapla(d);
+  }, { onTemizle: function () { api.remove('eg-ras'); st.m = null; $('#eg-exp').hidden = true; $('#eg-tifnot').hidden = true; $('#eg-tab').tBodies[0].innerHTML = ''; $('#eg-big').textContent = '—'; $('#eg-meta').textContent = ''; $('#eg-leg').innerHTML = ''; } });
+  function hesapla(d) {
     err('');
-    var g = st.point, fc = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: { ad: 'Nokta' }, geometry: { type: 'Point', coordinates: [g.lon, g.lat] } }] };
-    var r; try { r = P.intersect(fc, { scales: P.SCALES.map(function (s) { return s.key; }), datum: datum(), tolerance: tol() }); } catch (e) { err(e.message); return; }
-    st.res = r; drawDetail(fc);
-    var dg = datum() === 'ED50' ? K.transform('geo-turef', 'geo-ed50', g) : g;
-    var h = ['<div class="result-head"><span class="eyebrow">Nokta · ' + (datum() === 'ED50' ? 'ED50' : 'TUREF') + '</span><span class="big">' + U.esc(P.toDMS(dg.lat, true)) + '  ' + U.esc(P.toDMS(dg.lon, false)) + '</span><span class="meta">' + (datum() === 'ED50' ? 'ED50 coğrafi koordinatı (WGS84: ' + U.plain(g.lat, 6) + ', ' + U.plain(g.lon, 6) + ')' : 'Enlem ' + U.plain(g.lat, 7) + ' · boylam ' + U.plain(g.lon, 7)) + '</span></div>'];
-    h.push('<div class="scroll"><table class="t"><thead><tr><th>Ölçek</th><th>Pafta</th><th class="num">Pafta çizgisine</th><th></th></tr></thead><tbody>');
-    var a250 = r.scales.length ? P.ad250(r.scales[0].sheets[0].name) : null;
-    if (a250) h.push('<tr><td class="m">1/250.000</td><td class="m">' + U.esc(a250.onek) + ' ' + U.copyBtn(a250.onek) + ' <span class="meta">(' + (a250.bugun ? 'bugün ' + U.esc(a250.bugun) + ' · ' : '') + a250.kapsam + ')</span></td><td></td><td></td></tr>');
-    r.scales.forEach(function (s) { var x = s.sheets[0]; h.push('<tr><td class="m">' + s.label + '</td><td class="m">' + nameBtn(x.name) + ' ' + U.copyBtn(x.name) + '</td><td class="num">' + U.num(x.depth, 1) + ' m</td><td>' + (x.nearEdge ? '<span class="badge no">sınırda</span>' : '') + '</td></tr>'); });
-    h.push('</tbody></table></div><p class="hint">Pafta çizgisine uzaklık, noktanın bulunduğu paftanın en yakın kenarına olan yaklaşık uzaklıktır. Konum belirsizliğinden küçükse nokta komşu paftada da olabilir.</p>');
-    h.push('<div class="actions"><button type="button" class="btn ghost sm" id="pf-kekle">+ Bu noktayı listeye ekle</button><span class="hint">Birden çok noktanın paftalarını birlikte görmek ve indirmek için' + (noktaSay(st.fc) ? ' (listede ' + noktaSay(st.fc) + ' nokta var)' : '') + '</span></div>');
-    $('#pf-out').innerHTML = h.join(''); $('#pf-exp').hidden = false; fillScope();
-    var v = $('#pf-mscale').value, sk = v === 'auto' ? '1000' : v, nm = r.scales.filter(function (s) { return s.scale === sk; })[0].sheets[0].name, nb = P.neighbors(nm), list = [nm];
-    Object.keys(nb).forEach(function (k) { if (nb[k]) list.push(nb[k].name); });
-    drawSheets(list, [nm]); st.noktaPafta = nm;
-    if (fit) { var b = P.sheetFeature(nm, datum()).geometry.coordinates[0]; var bb = api.bboxOf({ features: [{ geometry: { coordinates: [b] } }] }); api.fit(bb, 17); }
+    var pay = 0.002;
+    Y.mozaik([d.bbox[0] - pay, d.bbox[1] - pay, d.bbox[2] + pay, d.bbox[3] + pay], 2.5e6).then(function (m) {
+      $('#eg-durum').textContent = '';
+      st.m = m; st.eb = DEM.egimBaki(m); st.yuzde = st.eb.egim.map(DEM.yuzdeyeCevir); st.msk = DEM.maske(m, [d.ring]); st.ring = d.ring;
+      st.alan = GD.polygonGeodesic(d.ring).area;
+      goster();
+    }).catch(function (e) { $('#eg-durum').textContent = ''; err(e.message); });
   }
-  // Koordinat sekmesindeki noktayı "Dosya ya da çizim" listesine ekler (birden çok nokta birlikte işlenir ve indirilir)
-  root.addEventListener('click', function (e) {
-    if (!e.target.closest || !e.target.closest('#pf-kekle')) return;
-    // Kutulardaki güncel koordinat eklenir (önceki sorgunun noktası değil; Codex 6. tur bulgusu)
-    var g; try { g = readInputs(); } catch (ex) { err(ex.message); return; }
-    st.point = g; var fc = st.fc || { type: 'FeatureCollection', features: [] };
-    fc.features.push({ type: 'Feature', properties: { ad: 'Nokta ' + (noktaSay(fc) + 1) }, geometry: { type: 'Point', coordinates: [g.lon, g.lat] } });
-    st.fc = fc; st.drawn = true; if (!st.base || st.base === 'ornek_parsel') st.base = 'noktalar';
-    U.$('.subtabs[data-group="pf"]', root)._select('dosya');
-    U.toast('Nokta listeye eklendi · ' + noktaSay(fc) + ' nokta. Haritaya dokunarak eklemeye devam etmek için Nokta ekle\'yi seçin.');
-  });
-  $('#pf-kbul').addEventListener('click', function () { try { st.point = readInputs(); runPoint(true); } catch (e) { err(e.message); } });
-  ['#pf-k1', '#pf-k2'].forEach(function (s) { $(s).addEventListener('keydown', function (e) { if (e.key === 'Enter') $('#pf-kbul').click(); }); });
-  // Haritaya tıklama (çizim yokken): pafta adı görünümünde ya da yüklü dosyada bir pafta hücresine tıklanırsa o pafta açılır;
-  // diğer her durumda tıklanan noktanın paftaları bulunur (sekme Koordinat'a geçer).
-  function noktaAc(g, sigdir) {
-    st.point = g; var sek = U.$('.subtabs[data-group="pf"]', root);
-    if (st.mode !== 'koord') sek._select('koord');
-    setInputs(g); runPoint(sigdir);
-  }
-  api.ready.then(function () {
-    api.map.on('click', function (e) {
-      if (drawer.mode) return;
-      var hucre = api.map.getLayer('pf-ag-fill') ? api.map.queryRenderedFeatures(e.point, { layers: ['pf-ag-fill'] })[0] : null;
-      if (hucre && (st.mode === 'ad' || (st.mode === 'dosya' && st.fc))) { openName(hucre.properties.n); return; }
-      noktaAc({ lat: e.lngLat.lat, lon: e.lngLat.lng }, false);
-      // Tıklanan noktanın paftasına yumuşakça yaklaşılır (uzaktan tıklanınca pafta görünmüyordu); zaten yakındaysa harita yerinde kalır
-      if (st.noktaPafta && api.map.getZoom() < 14) {
-        var bb = api.bboxOf({ features: [P.sheetFeature(st.noktaPafta, datum())] });
-        if (bb) api.map.fitBounds([[bb[0], bb[1]], [bb[2], bb[3]]], { padding: 60, maxZoom: 16, duration: window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1200 });
-      }
-    });
-  });
-  // Hızlı arama: pafta adı ya da koordinat (enlem boylam; ondalık ya da derece-dakika-saniye; seçili TM/UTM sisteminde Y X)
-  function hizliAra() {
-    err(''); var t = $('#pf-ara').value.trim(); if (!t) return;
-    try { var p = P.fromName(t); openName(p.name); return; } catch (e) { /* ad değil */ }
-    // 1/250.000 pafta adı (ör. ANKARA): kapsadığı altı 1/100.000 paftası listelenir (Claude denetimi D3-23)
-    var a250 = P.ara250(t);
-    if (a250) {
-      U.$('.subtabs[data-group="pf"]', root)._select('ad'); st.res = null; st.name = null; $('#pf-exp').hidden = true; drawDetail(null);
-      $('#pf-out').innerHTML = '<div class="eyebrow">1/250.000 pafta</div><div class="big">' + U.esc(a250.ad.toLocaleUpperCase('tr-TR')) + '</div>' + (a250.bugun ? '<p class="hint">Bugünkü adı: ' + U.esc(a250.bugun) + '</p>' : '') +
-        '<p>Kapsadığı 1/100.000 paftaları (ayrıntı için seçin):</p><div class="actions">' + a250.paftalar.map(function (n) { return '<button type="button" class="btn ghost sm" data-open="' + U.esc(n) + '">' + U.esc(a250.ad.toLocaleUpperCase('tr-TR') + '-' + n) + '</button>'; }).join('') + '</div>';
-      api.ready.then(function () { var b = a250.bounds; api.map.fitBounds([[b.west, b.south], [b.east, b.north]], { padding: 40, duration: 0 }); });
-      return;
-    }
-    // MGRS (ör. 36S VK 89019 18690)
-    if (/^\d{1,2}\s*[C-HJ-NP-X]\s*[A-HJ-NP-Z]{2}\s*\d/i.test(t)) { try { noktaAc(K.fromMGRS(t), true); return; } catch (e) { /* MGRS değil */ } }
-    var parca = /;/.test(t) ? t.split(/\s*;\s*/) : t.split(/\s+/).filter(Boolean);
-    // boşluklu derece dakika saniye: "39 55 14.88 32 51 14.76"
-    if (parca.length === 6 && parca.every(function (x) { return isFinite(K.parseNumber(x)); })) parca = [parca.slice(0, 3).join(' '), parca.slice(3).join(' ')];
-    // dilim önekli TM: "TM33 487175,983 4420657,093" ya da "33 487175.983 4420657.093"
-    if (parca.length === 3) {
-      var dz = /^(?:TM)?(27|30|33|36|39|42|45)$/i.exec(parca[0]), y3 = K.parseNumber(parca[1]), x3 = K.parseNumber(parca[2]);
-      if (dz && y3 > 1e5 && y3 < 9e5 && x3 > 3.9e6 && x3 < 4.8e6) { var did = 'tm-turef-' + dz[1]; /* girilen koordinat TUREF kabul edilir (ED50 için Koordinat sekmesi) */ noktaAc(K.transform(did, 'geo-turef', { y: y3, x: x3 }), true); return; }
-    }
-    if (parca.length === 1 && /^-?\d+\.\d+,-?\d+\.\d+$/.test(t)) parca = t.split(',');
-    if (parca.length === 2) {
-      var a = K.parseAngle(parca[0], 'lat'), b = K.parseAngle(parca[1], 'lon');
-      if (isFinite(a) && isFinite(b) && a > 34 && a < 44 && b > 24 && b < 47) { noktaAc({ lat: a, lon: b }, true); return; }
-      // ters sıra (boylam, enlem): yer değiştirip açar ve bildirir
-      var a2 = K.parseAngle(parca[1], 'lat'), b2 = K.parseAngle(parca[0], 'lon');
-      if (isFinite(a2) && isFinite(b2) && a2 > 34 && a2 < 44 && b2 > 24 && b2 < 47 && !(a > 34 && a < 44)) { noktaAc({ lat: a2, lon: b2 }, true); U.toast('Değerler boylam, enlem sırasında görünüyor; enlem ' + U.num(a2, 4) + '°, boylam ' + U.num(b2, 4) + '° olarak açıldı.'); return; }
-      var y = K.parseNumber(parca[0]), x = K.parseNumber(parca[1]);
-      if (isFinite(y) && isFinite(x)) {
-        if (y > 3e6 && x < 1e6) { var tmp = y; y = x; x = tmp; }
-        if (y > 1e5 && y < 9e5 && x > 3.9e6 && x < 4.8e6) {
-          var id = $('#pf-ksys').value;
-          if (S[id].kind === 'geo') { if (st.mode !== 'koord') U.$('.subtabs[data-group="pf"]', root)._select('koord'); err('Y ' + U.num(y, 2) + ' · X ' + U.num(x, 2) + ' metre koordinatına benziyor. Hangi 3° TM ya da UTM diliminde olduğunu "Koordinat sistemi" listesinden seçip yeniden arayın.'); $('#pf-ksys').focus(); return; }
-          noktaAc(K.transform(id, 'geo-turef', { y: y, x: x }), true); return;
-        }
-      }
-    }
-    st.res = null; st.name = null; $('#pf-out').innerHTML = ''; $('#pf-exp').hidden = true; drawDetail(null);
-    err('"' + t + '" pafta adı ya da koordinat olarak tanınmadı. Örnekler: G25-d-01-d · 39,9208 32,8541 · 39°55\'15" 32°51\'15" · 487200 4420800 (Koordinat sekmesinde dilim seçili).');
-  }
-  $('#pf-arabul').addEventListener('click', hizliAra);
-  $('#pf-ara').addEventListener('keydown', function (e) { if (e.key === 'Enter') hizliAra(); });
-
-  // ---------- Pafta adı ----------
-  function openName(n) { U.$('.subtabs[data-group="pf"]', root)._select('ad'); $('#pf-ad').value = n; runName(true); }
-  root.addEventListener('click', function (e) { var b = e.target.closest('[data-open]'); if (b) { e.preventDefault(); openName(b.getAttribute('data-open')); } });
-  function runName(fit) {
-    err('');
-    var p; try { p = P.fromName($('#pf-ad').value); } catch (e) { err(e.message); $('#pf-out').innerHTML = ''; $('#pf-exp').hidden = true; return; }
-    st.name = p.name; $('#pf-ad').value = p.name;
-    var dt = datum(), c = P.corners(p.name, dt), b = p.bounds, nb = P.neighbors(p.name), par = P.parents(p.name), ch = P.children(p.name);
-    var g = window.TA.GD, wN = g.inverse(b.north, b.west, b.north, b.east).s, wS = g.inverse(b.south, b.west, b.south, b.east).s, hW = g.inverse(b.north, b.west, b.south, b.west).s;
-    var area = P._ringArea(P.sheetFeature(p.name, 'TUREF').geometry.coordinates[0]);
-    var tmLbl = (dt === 'ED50' ? 'ED50' : 'ITRF96') + ' 3° TM ' + c.cm, utmLbl = (dt === 'ED50' ? 'ED50' : 'WGS84') + ' UTM ' + c.zone + 'K';
-    var h = ['<div class="result-head"><span class="eyebrow">' + p.label + ' pafta · ' + (dt === 'ED50' ? 'ED50' : 'TUREF') + '</span><span class="big">' + U.esc(p.name) + ' ' + U.copyBtn(p.name) + '</span><span class="meta">Kuzey ' + U.esc(P.toDMS(b.north, true)) + ' · Güney ' + U.esc(P.toDMS(b.south, true)) + ' · Batı ' + U.esc(P.toDMS(b.west, false)) + ' · Doğu ' + U.esc(P.toDMS(b.east, false)) + '</span></div>'];
-    h.push('<dl class="kv"><dt>Boyut</dt><dd>' + U.num(wN, 1) + ' m (kuzey kenarı) · ' + U.num(wS, 1) + ' m (güney kenarı) · ' + U.num(hW, 1) + ' m (yükseklik)</dd><dt>Alan</dt><dd>' + m2(area) + '</dd>' + (function () { var a = P.ad250(p.name); return a ? '<dt>1/250.000</dt><dd>' + U.esc(a.onek) + ' (' + (a.bugun ? 'bugün ' + U.esc(a.bugun) + ' · ' : '') + a.kapsam + ') · ön ekli ad ' + U.esc(a.tamAd) + ' ' + U.copyBtn(a.tamAd) + '</dd>' : ''; })() + '<dt>Projeksiyon</dt><dd>' + tmLbl + ' (EPSG:' + S[(dt === 'ED50' ? 'tm-ed50-' : 'tm-turef-') + c.cm].epsg + ')</dd></dl>');
-    h.push('<div class="scroll"><table class="t"><thead><tr><th>Köşe</th><th>Enlem</th><th>Boylam</th><th class="num">Y (' + tmLbl + ')</th><th class="num">X</th><th class="num">UTM Y</th><th class="num">UTM X</th></tr></thead><tbody>');
-    [['KB', 'Kuzeybatı'], ['KD', 'Kuzeydoğu'], ['GD', 'Güneydoğu'], ['GB', 'Güneybatı']].forEach(function (k) {
-      var q = c[k[0]]; h.push('<tr><td>' + k[1] + '</td><td class="m">' + U.esc(P.toDMS(q.lat, true)) + '</td><td class="m">' + U.esc(P.toDMS(q.lon, false)) + '</td><td class="num">' + U.num(q.tm.y, 3) + '</td><td class="num">' + U.num(q.tm.x, 3) + '</td><td class="num">' + U.num(q.utm.y, 3) + '</td><td class="num">' + U.num(q.utm.x, 3) + '</td></tr>');
-    });
-    h.push('</tbody></table></div><p class="hint">UTM sütunları: ' + utmLbl + '. Düzlem koordinatları paftanın kendi datumundadır.</p>');
-    // komşular 3x3
-    var cell = function (k) { var x = nb[k]; return x ? '<button type="button" class="pf-c" data-open="' + U.esc(x.name) + '"><span>' + k + '</span>' + U.esc(x.name) + '</button>' : '<span class="pf-c off">—</span>'; };
-    h.push('<div class="pf-nb"><h3 class="pf-h">Komşu paftalar</h3><div class="pf-grid">' + cell('KB') + cell('K') + cell('KD') + cell('B') + '<span class="pf-c me">' + U.esc(p.name) + '</span>' + cell('D') + cell('GB') + cell('G') + cell('GD') + '</div></div>');
-    if (par.length) h.push('<p class="pf-chain"><span class="eyebrow">Üst paftalar</span> ' + par.map(function (x) { return '<span class="pf-tag">' + x.label + '</span> ' + nameBtn(x.name); }).join(' <span class="meta">›</span> ') + '</p>');
-    ch.forEach(function (c2) { h.push('<p class="pf-chain"><span class="eyebrow">Alt paftalar ' + c2.label + ' (' + c2.list.length + ')</span> ' + c2.list.map(function (x) { return nameBtn(x.name); }).join(' ') + '</p>'); });
-    $('#pf-out').innerHTML = h.join(''); $('#pf-exp').hidden = false; fillScope();
-    var list = [p.name]; Object.keys(nb).forEach(function (k) { if (nb[k]) list.push(nb[k].name); });
-    drawDetail(null); drawSheets(list, [p.name]);
-    if (fit) { var fb = api.bboxOf({ features: [P.sheetFeature(p.name, dt)] }); api.fit(fb, 17); }
-  }
-  $('#pf-adbul').addEventListener('click', function () { runName(true); });
-  $('#pf-ad').addEventListener('keydown', function (e) { if (e.key === 'Enter') runName(true); });
-
-  // ---------- Sekme ve ayar değişimleri ----------
-  U.$('.subtabs[data-group="pf"]', root).addEventListener('tabchange', function (e) {
-    st.mode = e.detail; setDraw(null); err('');
-    api.map.getCanvas().style.cursor = st.mode === 'koord' ? 'crosshair' : '';
-    $('#pf-out').innerHTML = ''; $('#pf-exp').hidden = true; drawSheets([]); drawDetail(null); st.res = null;
-    if (st.mode === 'dosya' && st.fc) runFile(false);
-    if (st.mode === 'koord' && st.point) runPoint(false);
-    if (st.mode === 'ad' && st.name) runName(false);
-  });
-  function rerun() { datumNote(); fillExpCrs(); if (st.mode === 'dosya' && st.fc) runFile(false); else if (st.mode === 'koord' && st.point) runPoint(false); else if (st.mode === 'ad' && st.name) runName(false); }
-  $('#pf-datum').addEventListener('change', rerun); $('#pf-tol').addEventListener('change', rerun); fs.addEventListener('change', function () { if (st.mode === 'dosya') rerun(); });
-
-  // ---------- Dışa aktarma ----------
-  // Birden çok parselde dışa aktarım tek parsele daraltılabilir ("Tümü" ya da bir parsel)
-  function parselSec() {
-    var w = $('#pf-eparselw'), s = $('#pf-eparsel'), n = st.mode === 'dosya' && st.fc ? st.fc.features.length : 0, eski = s.value;
-    w.hidden = n < 2; if (n < 2) { s.innerHTML = ''; return; }
-    s.innerHTML = '<option value="-1">Tümü (' + n + ' detay)</option>' + st.fc.features.map(function (f, i) { return '<option value="' + i + '">' + U.esc(featName(f, i)) + '</option>'; }).join('');
-    if (eski !== '' && +eski < n) s.value = eski;
-  }
-  function parselNo() { var v = $('#pf-eparsel').value; return $('#pf-eparselw').hidden || v === '' ? -1 : +v; }
-  function parselde(x) { var p = parselNo(); return p < 0 || x.features.indexOf(p) >= 0; }
-  function fillScope() {
-    var sel = $('#pf-esc'), o = [];
-    if (st.mode === 'dosya' && st.res) {
-      parselSec();
-      st.res.scales.forEach(function (s) { var say = s.skipped ? 0 : s.sheets.filter(parselde).length; if (say) o.push([s.scale, s.label + ' – ' + say + ' pafta']); });
-      if (o.length > 1) o.push(['all', 'Seçili bütün ölçekler']);
-      o.push(['detay', 'Girdi detayları + pafta adları (en ince ölçek)']);
-    } else if (st.mode === 'koord' && st.res) {
-      // Haritada gösterilen ölçek en başta; "bütün ölçekler" iç içe çerçeveler verdiği için sona konur
-      var mv = $('#pf-mscale').value, ms = mv === 'auto' ? '1000' : mv, ss = st.res.scales.slice().sort(function (a, b) { return (b.scale === ms) - (a.scale === ms); });
-      ss.forEach(function (s) { if (s.sheets.length) o.push([s.scale, 'Yalnız ' + s.label + ' paftası (' + s.sheets[0].name + ')']); });
-      o.push(['all', 'Bütün ölçekler, iç içe (' + ss.length + ' çerçeve)']);
-    }
-    else if (st.mode === 'ad' && st.name) {
-      o.push(['bu', 'Bu pafta (' + st.name + ')'], ['komsu', 'Bu pafta ve komşuları (3×3)']);
-      P.children(st.name).forEach(function (c) { o.push(['alt-' + c.scale, 'Alt paftalar ' + c.label + ' (' + c.list.length + ')']); });
-    }
-    sel.innerHTML = o.map(function (x) { return '<option value="' + x[0] + '">' + U.esc(x[1]) + '</option>'; }).join('');
-    expNote();
-  }
-  function sheetList() {
-    var v = $('#pf-esc').value, out = [];
-    if (st.mode === 'ad') {
-      if (v === 'bu') out.push({ n: st.name });
-      else if (v === 'komsu') { out.push({ n: st.name }); var nb = P.neighbors(st.name); P.DIRS.forEach(function (d) { if (nb[d[0]]) out.push({ n: nb[d[0]].name, yon: d[0] }); }); }
-      else { var sk = v.slice(4); P.children(st.name).forEach(function (c) { if (c.scale === sk) c.list.forEach(function (x) { out.push({ n: x.name }); }); }); }
-      return out;
-    }
-    st.res.scales.forEach(function (s) {
-      if (s.skipped || !(v === 'all' || v === s.scale)) return;
-      s.sheets.forEach(function (x) { if (st.mode === 'dosya' && !parselde(x)) return; out.push({ n: x.name, area: x.area, share: x.share, length: x.length, points: x.points, depth: x.depth, near: x.nearEdge }); });
-    });
-    return out;
-  }
-  function resolveCrs(list) {
-    var v = $('#pf-ecrs').value, ed = datum() === 'ED50', lon = 0;
-    if (v !== 'auto-tm' && v !== 'auto-utm') return v;
-    list.forEach(function (x) { var b = P.fromName(x.n).bounds; lon += (b.west + b.east) / 2; }); lon /= Math.max(1, list.length);
-    if (v === 'auto-tm') return (ed ? 'tm-ed50-' : 'tm-turef-') + K.tmCmFor(lon);
-    return (ed ? 'utm-ed50-' : 'utm-wgs84-') + Math.min(38, Math.max(35, K.utmZoneFor(lon)));
-  }
-  function expNote() {
-    var fmt = $('#pf-efmt').value, n = [];
-    $('#pf-ecrs').disabled = !!F.WGS_ONLY[fmt];
-    if (F.WGS_ONLY[fmt]) n.push({ geojson: 'GeoJSON', kml: 'KML', kmz: 'KMZ' }[fmt] + ' standardı gereği WGS84 coğrafi koordinatla yazılır.');
-    else if ((st.res || st.name) && $('#pf-esc').value) { try { var id = resolveCrs(sheetList()); n.push('Çıktı sistemi: ' + label(id) + (S[id].epsg ? ' (EPSG:' + S[id].epsg + ')' : '') + '.'); if (S[id].datum !== (datum() === 'ED50' ? 'ED50' : S[id].datum === 'WGS84' ? 'WGS84' : 'TUREF')) n.push('Pafta datumu ile çıktı datumu farklı; çerçeveler dönüştürülerek yazılır.'); } catch (e) { /* liste yok */ } }
-    if (fmt === 'dxf') n.push('Her ölçek ayrı katmanda (PAFTA_5000 gibi); pafta adları ortada, ölçeğe uygun yükseklikte yazılır. Kenarlar 200 m\'yi geçmeyecek biçimde sıklaştırılır; paralel ve meridyenler projeksiyonda doğru eğrilikte çizilir.');
-    if (fmt === 'csv') n.push('CSV: pafta adı, ölçek, köşe coğrafi koordinatları (derece) ve seçilen projeksiyonda köşe Y/X değerleri.');
-    if ($('#pf-esc').value === 'detay') n.push('Girdi detayları, her birinin düştüğü paftaların adlarıyla (pafta alanı) birlikte yazılır.');
-    $('#pf-enote').textContent = n.join(' ');
-  }
-  ['#pf-efmt', '#pf-ecrs', '#pf-esc'].forEach(function (s) { $(s).addEventListener('change', expNote); });
-  $('#pf-eparsel').addEventListener('change', function () { var v = $('#pf-esc').value; fillScope(); if ([].some.call($('#pf-esc').options, function (o) { return o.value === v; })) $('#pf-esc').value = v; expNote(); });
-  function csvOut(list, crs) {
-    var dt = datum(), s = S[crs], rows = [['pafta', 'olcek', 'datum', 'KB_enlem', 'KB_boylam', 'KD_enlem', 'KD_boylam', 'GD_enlem', 'GD_boylam', 'GB_enlem', 'GB_boylam'].concat(s.kind === 'proj' ? ['sistem', 'KB_Y', 'KB_X', 'KD_Y', 'KD_X', 'GD_Y', 'GD_X', 'GB_Y', 'GB_X'] : []).concat(st.mode === 'dosya' ? ['kesisim_m2', 'pay_yuzde', 'uzunluk_m', 'nokta', 'kenarda'] : [])];
-    var fx = function (v, d) { return (+v).toFixed(d).replace('.', ','); };
-    list.forEach(function (x) {
-      var p = P.fromName(x.n), b = p.bounds, cs = [[b.north, b.west], [b.north, b.east], [b.south, b.east], [b.south, b.west]];
-      var r = [p.name, p.label, dt]; cs.forEach(function (c) { r.push(fx(c[0], 8), fx(c[1], 8)); });
-      if (s.kind === 'proj') { r.push(s.label); cs.forEach(function (c) { var g = dt === 'ED50' ? K.transform('geo-ed50', 'geo-turef', { lat: c[0], lon: c[1] }) : { lat: c[0], lon: c[1] }, q = K.transform('geo-turef', crs, g); r.push(fx(q.y, 3), fx(q.x, 3)); }); }
-      if (st.mode === 'dosya') r.push(fx(x.area || 0, 2), fx(x.share || 0, 4), fx(x.length || 0, 2), x.points || 0, x.near ? 'evet' : '');
-      rows.push(r);
-    });
-    return '﻿' + rows.map(function (r) { return r.map(function (v) { v = String(v); return /[;"\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(';'); }).join('\r\n') + '\r\n';
-  }
-  $('#pf-edl').addEventListener('click', function () {
-    err('');
+  function goster() {
+    if (!st.m) return; err('');
+    var m = st.m, baki = $('#eg-gos').value === 'baki', satir = [], renk, tablo;
+    $('#eg-sinw').hidden = baki;
+    var ist = DEM.istatistik(m, st.msk), top = 0, n = 0;
+    for (var k = 0; k < st.yuzde.length; k++) if (st.msk[k] && isFinite(st.yuzde[k])) { top += st.yuzde[k]; n++; }
     try {
-      var fmt = $('#pf-efmt').value, dt = datum(), list, crs, base, out, fc;
-      if ($('#pf-esc').value === 'detay') {
-        var fin = st.res.scales.filter(function (s) { return !s.skipped; }).slice(-1)[0];
-        fc = { type: 'FeatureCollection', features: st.fc.features.map(function (f, i) { if (parselNo() >= 0 && i !== parselNo()) return null; var p = Object.assign({}, f.properties || {}); p.paftalar = fin.sheets.filter(function (x) { return x.features.indexOf(i) >= 0; }).map(function (x) { return x.name; }).join(', '); p.pafta_olcek = fin.label; p.pafta_datum = dt; return { type: 'Feature', properties: p, geometry: f.geometry }; }).filter(Boolean) };
-        crs = F.WGS_ONLY[fmt] ? 'geo-turef' : (function () { var v = $('#pf-ecrs').value; if (v.indexOf('auto') !== 0) return v; var b = F.bbox(fc), lon = (b[0] + b[2]) / 2; return v === 'auto-tm' ? (dt === 'ED50' ? 'tm-ed50-' : 'tm-turef-') + K.tmCmFor(lon) : (dt === 'ED50' ? 'utm-ed50-' : 'utm-wgs84-') + Math.min(38, Math.max(35, K.utmZoneFor(lon))); })();
-        base = st.base + '_paftalar';
-        if (fmt === 'csv') { var h = Object.keys(fc.features[0].properties); out = { name: base + '.csv', data: '﻿' + [h.join(';')].concat(fc.features.map(function (f) { return h.map(function (k) { var v = String(f.properties[k] == null ? '' : f.properties[k]); return /[;"\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(';'); })).join('\r\n') + '\r\n' }; }
-        else out = F.write(fc, 'geo-turef', { format: fmt, crs: crs, nameField: 'paftalar', textField: fmt === 'dxf' ? 'paftalar' : null, textHeight: 2 }, base);
-        U.download(out.name, out.data); return;
+      if (!baki) {
+        var sn = sinirlar(), rk = rampa(sn.length - 1), sa = DEM.sinifAlanlari(m, st.yuzde, sn, st.msk);
+        tablo = sn.slice(0, -1).map(function (a, i) { return { ad: '%' + U.num(a, a % 1 ? 1 : 0) + (isFinite(sn[i + 1]) ? '–' + U.num(sn[i + 1], sn[i + 1] % 1 ? 1 : 0) : ' ve üzeri'), renk: rk[i], alan: sa.alan[i] }; });
+        var toplam = sa.toplam;
+        renk = function (kk) { if (!st.msk[kk]) return null; var v = st.yuzde[kk]; if (!isFinite(v)) return null; for (var s = 0; s < sn.length - 1; s++) if (v >= sn[s] && v < sn[s + 1]) return rk[s]; return rk[rk.length - 1]; };
+      } else {
+        var sinif = new Int8Array(m.w * m.h).fill(-2);
+        for (var kk = 0; kk < sinif.length; kk++) { if (!st.msk[kk] || !isFinite(st.yuzde[kk])) continue; sinif[kk] = st.yuzde[kk] < 1 || !isFinite(st.eb.baki[kk]) ? -1 : yonSinifi(st.eb.baki[kk]); }
+        var deg = new Float32Array(sinif.length); for (var q = 0; q < deg.length; q++) deg[q] = sinif[q] === -2 ? NaN : sinif[q] + 1;
+        var sb = DEM.sinifAlanlari(m, deg, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], st.msk);
+        tablo = [{ ad: DUZ[0], renk: AR.hex(DUZ[1]), alan: sb.alan[0] }].concat(YONLER.map(function (y, i) { return { ad: y[0], renk: AR.hex(y[1]), alan: sb.alan[i + 1] }; }));
+        toplam = sb.toplam;
+        renk = function (kk) { var s = sinif[kk]; if (s === -2) return null; return s === -1 ? AR.hex(DUZ[1]) : AR.hex(YONLER[s][1]); };
       }
-      list = sheetList(); if (!list.length) throw new Error('İndirilecek pafta yok');
-      crs = F.WGS_ONLY[fmt] ? 'geo-turef' : resolveCrs(list);
-      base = 'paftalar_' + (st.mode === 'ad' ? st.name.replace(/İ/g, 'I') : st.mode === 'dosya' ? (parselNo() >= 0 ? U.slug(featName(st.fc.features[parselNo()], parselNo())) : U.slug(st.base)) : 'nokta') + '_' + dt.toLowerCase();
-      if (fmt === 'csv') { U.download(base + '.csv', csvOut(list, crs)); return; }
-      fc = { type: 'FeatureCollection', features: list.map(function (x) {
-        var p = P.fromName(x.n), extra = {};
-        if (st.mode === 'dosya') { if (x.area) { extra.kesisim_m2 = Math.round(x.area * 100) / 100; extra.pay_yuzde = Math.round(x.share * 10000) / 10000; } if (x.length) extra.uzunluk_m = Math.round(x.length * 100) / 100; if (x.points) extra.nokta = x.points; extra.kenarda = x.near ? 'evet' : 'hayir'; }
-        if (x.yon) extra.yon = x.yon;
-        if (fmt === 'dxf') { extra.katman = 'PAFTA_' + p.scale; extra._yh = TEXT_H[p.scale]; }
-        return P.sheetFeature(p.name, dt, extra, true);
-      }) };
-      out = F.write(fc, 'geo-turef', { format: fmt, crs: crs, nameField: 'pafta', textField: fmt === 'dxf' ? 'pafta' : null, textHeightField: '_yh', centerText: true, layerField: fmt === 'dxf' ? 'katman' : null, textHeight: 50 }, base);
-      if (fmt === 'shp') {
-        var files = F.unzip(out.data), enc = new TextEncoder();
-        files['BENIOKU.txt'] = enc.encode('Pafta çerçeveleri\r\nBölümleme: Büyük Ölçekli Harita ve Harita Bilgileri Üretim Yönetmeliği (2018) md. 73, Ek-9\r\nPafta datumu: ' + (dt === 'ED50' ? 'ED50' : 'TUREF / ITRF96') + '\r\nÇıktı koordinat sistemi: ' + label(crs) + (S[crs].epsg ? ' (EPSG:' + S[crs].epsg + ')' : '') + '\r\nÜretim: topografya.com.tr Pafta Bulucu\r\n');
-        out.data = F.zip(files);
-      }
-      U.download(out.name, out.data);
-    } catch (e) { err('İndirme hazırlanamadı: ' + e.message); }
+    } catch (e) { err(e.message); return; }
+    st.tablo = tablo; st.toplam = toplam;
+    $('#eg-eb').textContent = baki ? 'Bakı' : 'Eğim';
+    $('#eg-big').textContent = AR.alanYaz(st.alan);
+    $('#eg-meta').textContent = 'ortalama eğim %' + U.num(top / n, 1) + ' · kot ' + U.num(ist.min, 0) + '–' + U.num(ist.max, 0) + ' m · karo pikseli ≈ ' + U.num(DEM.pikselBoyu((st.ring[0][1]), m.z), 0) + ' m' + (m.eksik ? ' · ' + m.eksik + ' karo eksik' : '');
+    $('#eg-tab').tBodies[0].innerHTML = tablo.map(function (r) { return '<tr><td><i style="display:inline-block;width:12px;height:12px;margin-right:8px;vertical-align:-1px;border:1px solid var(--text);background:rgb(' + r.renk.join(',') + ')"></i>' + U.esc(r.ad) + '</td><td class="num">' + AR.alanYaz(r.alan) + '</td><td class="num">%' + U.num(toplam ? r.alan / toplam * 100 : 0, 1) + '</td></tr>'; }).join('');
+    $('#eg-leg').innerHTML = tablo.map(function (r) { return '<span><i style="background:rgb(' + r.renk.join(',') + ')"></i>' + U.esc(r.ad) + '</span>'; }).join('');
+    api.setImage('eg-ras', AR.resim(m, renk), DEM.koseler(m), +$('#eg-op').value);
+    $('#eg-exp').hidden = false; $('#eg-tifnot').hidden = false;
+  }
+  $('#eg-gos').addEventListener('change', goster);
+  $('#eg-sin').addEventListener('change', goster);
+  $('#eg-op').addEventListener('input', function () { if (st.m) api.setImage('eg-ras', null, null, +this.value).catch(function () {}); });
+  function tif(ad, dizi) {
+    var m = st.m, g = DEM.georef(m), d = new Float32Array(m.w * m.h);
+    for (var k = 0; k < d.length; k++) d[k] = st.msk[k] && isFinite(dizi[k]) ? dizi[k] : NaN;
+    U.download(ad + '.tif', GT.yaz({ w: m.w, h: m.h, data: d, x0: g.x0, y0: g.y0, px: g.px, py: g.px, epsg: 3857, aciklama: ad, telif: Y.ATIF_ASCII }), 'image/tiff');
+  }
+  $('#eg-tif-e').addEventListener('click', function () { if (st.m) tif('egim_yuzde', st.yuzde); });
+  $('#eg-tif-b').addEventListener('click', function () { if (st.m) tif('baki_derece', st.eb.baki); });
+  $('#eg-tif-d').addEventListener('click', function () { if (st.m) tif('yukseklik_m', st.m.data); });
+  $('#eg-csv').addEventListener('click', function () {
+    if (!st.tablo) return;
+    U.download(($('#eg-gos').value === 'baki' ? 'baki' : 'egim') + '_siniflari.csv', U.csvRapor([['sinif', 'alan_m2', 'alan_ha', 'oran_yuzde']].concat(st.tablo.map(function (r) { return [r.ad, r.alan.toFixed(1), (r.alan / 1e4).toFixed(4), (st.toplam ? r.alan / st.toplam * 100 : 0).toFixed(2)]; }))), 'text/csv');
   });
 }};
 
-(function(){var s=document.getElementById('t-pafta');U.subtabs(s);TOOLS['pafta'].init(s);})();
+(function(){var s=document.getElementById('t-egim');U.subtabs(s);TOOLS['egim'].init(s);})();
