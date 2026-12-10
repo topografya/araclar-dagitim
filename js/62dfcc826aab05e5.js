@@ -1069,6 +1069,19 @@
     var t = st.ozet.veri_tarihi ? st.ozet.veri_tarihi.split('-').reverse().join('.') : '';
     $('#sn-src').innerHTML = st.ozet.il_sayisi + ' il, ' + st.ozet.ilce_sayisi + ' ilçe · OpenStreetMap verisi ' + U.esc(t) + ' · © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap katkıcıları</a>, ODbL';
     renderList(); api.fit([25.6, 35.8, 44.9, 42.2]);
+    // adresteki seçim (?il=33 ya da ?il=33&ilce=<osm_id>; ilçe sayfaları ve öteki araçların paylaşılan bağlantıları): o birim işaretli açılır,
+    // kullanıcı yanına başka birimler ekleyebilir
+    var q = {}; try { var sp = new URLSearchParams(location.search); q = { il: sp.get('il'), ilce: sp.get('ilce') }; } catch (e) { /* eski tarayıcı */ }
+    var il = q.il && st.ozet.iller.filter(function (x) { return x.kod === q.il; })[0];
+    if (il) {
+      var ic = q.ilce && il.ilceler.filter(function (c) { return String(c.osm_id) === String(q.ilce); })[0], b = il.bbox;
+      if (ic) {
+        var tb = U.$('.subtabs[data-group="sn"] [data-tab="ilce"]', root); if (tb && st.level !== 'ilce') tb.click();
+        st.level = 'ilce'; st.sel.ilce.add(String(ic.osm_id)); renderList();
+        var f = st.ilceSade.features.filter(function (x) { return String(x.properties.osm_id) === String(ic.osm_id); })[0]; if (f) b = SN.bboxAll([f]);
+      } else { st.sel.il.add(il.kod); renderList(); }
+      if (b) api.ready.then(function () { api.fit(b, ic ? 11 : 9); });
+    }
   }).catch(function (e) { $('#sn-src').textContent = 'Veri yüklenemedi: ' + e.message + '. Sayfayı yenileyin.'; });
 }};
 
