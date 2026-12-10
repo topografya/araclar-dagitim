@@ -662,7 +662,7 @@
   var VARSAYILAN = { bina: 1, yol: 1, donati: 1 };
   var api = window.HARITA.create($('#os-map'), { center: [35.2, 39.1], zoom: 5, turkiye: true, ilSec: true, ilTik: function (ad) { ilAdindan(ad); } });
   var SN = window.TA.SN, VERI = window.TOPO_VERI;
-  // Sınırlar: veri miktarına göre. Küçük seçimlerde doğrudan istenir; büyüklerde önce öğe sayısı sorulur (yaklaşık 600 bayt/öğe: 120.000 öğe ≈ 70 MB)
+  // Sınırlar: veri miktarına göre. Küçük seçimlerde doğrudan istenir; büyüklerde önce öğe sayısı sorulur (yaklaşık 750 bayt/öğe: 120.000 öğe ≈ 90 MB; Mersin ili bina+yol+donatı 91.500 öğe, 69 MB, 54 sn)
   var HIZLI_BINA = 25, HIZLI = 200, ALAN_UST = 50000, OGE_UST = 120000;
   // ortak bilgi kutusu: öğenin adı, türü ve ölçüleri
   var KATAD = { bina: 'Bina', yol: 'Yol', demiryolu: 'Raylı sistem', su: 'Su', arazi: 'Arazi kullanımı', yesil: 'Park / spor alanı', donati: 'Donatı', enerji: 'Enerji hattı' };
