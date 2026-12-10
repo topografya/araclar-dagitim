@@ -808,7 +808,14 @@
   var secim = AR.alanSecici(api, root, function (d) {
     st.ring = d.ring; st.geo = d.geo; st.idari = d.idari; st.km2 = d.idari ? d.km2 : GD.polygonGeodesic(d.ring).area / 1e6; err(''); alanDurum();
     if (st.km2 > ALAN_UST) err('Seçilen alan ' + U.num(st.km2, 0) + ' km²; en çok ' + U.num(ALAN_UST, 0) + ' km² seçilebilir. Haritada çalışacağınız yere yakınlaşıp alanı yeniden seçin ya da listeden bir ilçe seçin.');
-  }, { onTemizle: function () { st.ring = null; st.geo = null; st.idari = null; err(''); alanDurum(); }, onHata: err });
+  }, { onTemizle: function () {
+    // seçimle birlikte getirilen veri de kaldırılır: harita katmanları, özet, lejant, dışa aktarma
+    if (st.istek) st.istek.abort();
+    Object.keys(RENK).forEach(function (k) { api.remove('os-' + k); });
+    st.ring = null; st.geo = null; st.idari = null; st.veri = null; st.ozet = null; err('');
+    $('#os-big').textContent = '—'; $('#os-meta').textContent = ''; $('#os-ozet').innerHTML = ''; $('#os-leg').innerHTML = ''; $('#os-exp').hidden = true;
+    alanDurum();
+  }, onHata: err });
   // Türkiye görünümünde çizilen çokgen sınırı her zaman aşar: çizime başlarken yakınlaşmayı hatırlat
   $('[data-alan="cokgen"]').addEventListener('click', function () {
     if (secim.drawer.mode === 'Polygon' && api.map.getZoom() < 11) $('#os-alan').textContent = 'Önce çalışacağınız mahalleye yakınlaşın (telefonda iki parmakla), sonra köşelere dokunun; bitirmek için haritadaki "Bitir" düğmesine basın.';
