@@ -325,10 +325,22 @@
         var a = ALTLIK[k];
         return '<option value="' + k + '"' + (api.altlik === k ? ' selected' : '') + ' title="' + a.baslik + '">' + a.ad + '</option>';
       }).join('') + '</select>' + (online ? not : '<span class="harita-altlik-not">Önizlemede kapalı · sitede çalışır</span>');
+      if (not && typeof katmanAc === 'function') katmanAc(true); // altlık yüklenemediyse not görünsün
     }
     secici();
     kutu.addEventListener('change', function (e) { var v = e.target.value; if (!ALTLIK[v]) return; kaydet(v); api.setBasemap(v); });
-    map.addControl({ onAdd: function () { return kutu; }, onRemove: function () { kutu.remove(); } }, 'top-left');
+    // Katmanlar düğmesi (sol üst): altlık seçici ve opaklık, CBS uygulamalarındaki gibi açılır panelde; harita yer kaplamasın diye kapalı başlar
+    var katman = document.createElement('div'), kpId = (map.getContainer().id || 'harita') + '-katmanlar';
+    katman.className = 'maplibregl-ctrl harita-katman';
+    katman.innerHTML = '<button type="button" class="harita-katman-btn" aria-expanded="false" aria-controls="' + kpId + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 8.5l10 5.5 10-5.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m2 13 10 5.5L22 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Katmanlar</span></button><div class="harita-katman-panel" id="' + kpId + '" hidden></div>';
+    var kBtn = katman.firstChild, kPanel = katman.lastChild;
+    function katmanAc(ac) { kPanel.hidden = !ac; kBtn.setAttribute('aria-expanded', ac ? 'true' : 'false'); }
+    kBtn.addEventListener('click', function (e) { e.stopPropagation(); katmanAc(kPanel.hidden); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !kPanel.hidden) katmanAc(false); });
+    map.on('mousedown', function () { katmanAc(false); }); map.on('touchstart', function () { katmanAc(false); });
+    kPanel.appendChild(kutu);
+    api.katmanPaneli = { el: kPanel, ac: katmanAc };
+    map.addControl({ onAdd: function () { return katman; }, onRemove: function () { katman.remove(); } }, 'top-left');
     // Açılış altlığı: kullanıcının son seçimi; yoksa aracın önerdiği (tematik araçlarda Gri), o da yoksa OSM
     if (online) api.setBasemap(kayitli() || (ALTLIK[opts.altlik] ? opts.altlik : 'osm'));
     var _setData = function (id) { kendi[id] = true; };
@@ -402,7 +414,7 @@
         // büyük il ya da dar ekranda yakınlaşma il seçim eşiğinin altında kalmasın (yoksa araç tıklamaları açılmaz)
         var cam = map.cameraForBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 30, maxZoom: 11 }) || {};
         map.easeTo({ center: cam.center || [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2], zoom: Math.max(cam.zoom || 0, IL_SEC_Z + 0.2), duration: 800 });
-        if (opts.ilTik) opts.ilTik(ad, g0(tam)); // araç ilin ilçelerini gösterebilsin (OSM Veri İndirme)
+        if (opts.ilTik) opts.ilTik(ad, g0(tam)); if (api.ilTik) api.ilTik(ad, g0(tam)); // araç ilin ilçelerini gösterebilsin (il/ilçe seçici)
       });
     }
     // Yer adı etiketleri (DOM): [{ ad, c: [boylam, enlem], tip: 'il'|'ilce', min, max }]; yalnız görünen alandaki ve yakınlaştırma aralığındakiler çizilir
@@ -467,7 +479,7 @@
         });
       }
       inp.addEventListener('input', uygula);
-      map.addControl({ onAdd: function () { return kutu2; }, onRemove: function () { kutu2.remove(); } }, opts.konum || 'top-left');
+      if (opts.konum) map.addControl({ onAdd: function () { return kutu2; }, onRemove: function () { kutu2.remove(); } }, opts.konum); else kPanel.appendChild(kutu2);
       uygula();
       return { el: kutu2, ayarla: function (v) { inp.value = v; uygula(); } };
     };
@@ -570,6 +582,91 @@
       get mode() { return mode; }, get vertices() { return verts.slice(); }
     };
   };
+  // TopoJSON → GeoJSON (yalnız Polygon/MultiPolygon; nicelenmiş yaylar)
+  H.topoFc = function (t) {
+    var o = t.objects[Object.keys(t.objects)[0]], tr = t.transform;
+    var yay = t.arcs.map(function (a) { var x = 0, y = 0; return a.map(function (p) { if (!tr) return p; x += p[0]; y += p[1]; return [x * tr.scale[0] + tr.translate[0], y * tr.scale[1] + tr.translate[1]]; }); });
+    function halka(ix) { var c = []; ix.forEach(function (i, k) { var a = i < 0 ? yay[~i].slice().reverse() : yay[i]; c = c.concat(k ? a.slice(1) : a); }); return c; }
+    return { type: 'FeatureCollection', features: o.geometries.filter(function (g) { return g.arcs; }).map(function (g) {
+      return { type: 'Feature', properties: g.properties || {}, geometry: { type: g.type, coordinates: g.type === 'Polygon' ? g.arcs.map(halka) : g.arcs.map(function (p) { return p.map(halka); }) } };
+    }) };
+  };
+  // İl ve ilçe seçici (çokgenle alan seçen araçlar): il ve ilçe listeleri; haritada ile tıklayınca ilçeler çizilir, ilçeye tıklayınca seçilir.
+  // Sınırlar: topografya/veri deposu (İl ve İlçe Sınırları aracının verisi, OpenStreetMap). onSec({ geo, ad, km2, osm, bbox })
+  H.idariSecici = function (api, kutu, onSec) {
+    var VERI = window.TOPO_VERI || (window.TOPO_VERI_KOK ? window.TOPO_VERI_KOK + 'sinirlar/' : null), U = window.U, map = api.map, id = (map.getContainer().id || 'harita');
+    var es = function (x) { return String(x).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+    var num = function (v) { return Math.round(v).toLocaleString('tr-TR'); };
+    kutu.className = 'row r2 harita-idari';
+    kutu.innerHTML = '<label class="f" for="' + id + '-il">İl<select id="' + id + '-il" disabled><option value="">Yükleniyor…</option></select></label><label class="f" for="' + id + '-ilce">İlçe<select id="' + id + '-ilce" disabled><option value="">Tüm il</option></select></label>';
+    var ilSel = kutu.querySelector('#' + id + '-il'), ilceSel = kutu.querySelector('#' + id + '-ilce');
+    var onbellek = {}, oz = null, ilceFc = null, acikIl = null, gorunur = true, lid = '_idari';
+    function getJson(ad) { if (!onbellek[ad]) onbellek[ad] = fetch(VERI + ad).then(function (r) { if (!r.ok) throw new Error(ad + ' alınamadı (' + r.status + ')'); return r.json(); }); return onbellek[ad]; }
+    if (VERI && window.fetch && location.protocol !== 'file:') getJson('ozet.json').then(function (o) {
+      oz = o;
+      ilSel.innerHTML = '<option value="">İl seçin</option>' + o.iller.slice().sort(function (a, b) { return a.ad.localeCompare(b.ad, 'tr'); }).map(function (il) { return '<option value="' + il.kod + '">' + es(il.ad) + '</option>'; }).join('');
+      ilSel.disabled = false;
+    }).catch(function () { ilSel.innerHTML = '<option value="">İl listesi yüklenemedi</option>'; });
+    else ilSel.innerHTML = '<option value="">Önizlemede kapalı</option>';
+    var nrm = function (x) { return String(x).toLocaleLowerCase('tr').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ı/g, 'i'); };
+    function ilBul(kod) { return oz && oz.iller.filter(function (i) { return i.kod === kod; })[0]; }
+    function katman() {
+      if (!gorunur || !ilceFc) { api.remove(lid); return; }
+      api.setData(lid, ilceFc, { line: '#3A3A3A', width: 1.1, dash: [4, 2], fillOpacity: 0.001 });
+    }
+    function sec(f, ad, km2, yakinlas) {
+      var b = [Infinity, Infinity, -Infinity, -Infinity];
+      (function w(x) { if (typeof x[0] === 'number') { b[0] = Math.min(b[0], x[0]); b[1] = Math.min(b[1], x[1]); b[2] = Math.max(b[2], x[0]); b[3] = Math.max(b[3], x[1]); } else x.forEach(w); })(f.geometry.coordinates);
+      if (yakinlas !== false) api.fit(b, 14);
+      onSec({ geo: f.geometry, ad: ad, km2: +km2 || 0, osm: f.properties.osm_id, bbox: b });
+    }
+    function ilAc(kod, yakinlas, hata) {
+      var il = ilBul(kod);
+      if (!il) { acikIl = null; ilceFc = null; katman(); ilceSel.innerHTML = '<option value="">Tüm il</option>'; ilceSel.disabled = true; return; }
+      acikIl = kod; gorunur = true;
+      ilceSel.innerHTML = '<option value="">Tüm il (' + num(il.alan_km2) + ' km²)</option>' + il.ilceler.slice().sort(function (a, b) { return a.ad.localeCompare(b.ad, 'tr'); }).map(function (c) { return '<option value="' + c.osm_id + '">' + es(c.ad) + '</option>'; }).join('');
+      ilceSel.disabled = false;
+      Promise.all([getJson('il.topo.json'), getJson('ilce/' + kod + '.topo.json')]).then(function (r) {
+        if (acikIl !== kod) return;
+        var f = H.topoFc(r[0]).features.filter(function (x) { return x.properties.il_kodu === kod; })[0];
+        ilceFc = H.topoFc(r[1]); katman();
+        if (f) sec(f, il.ad + ' (il)', il.alan_km2, yakinlas);
+      }).catch(function (e) { if (hata) hata('Sınır alınamadı: ' + e.message); });
+    }
+    var hataFn = null;
+    ilSel.addEventListener('change', function () { ilAc(ilSel.value, true, hataFn); });
+    ilceSel.addEventListener('change', function () {
+      var il = ilBul(acikIl); if (!il) return;
+      if (!ilceSel.value) { ilAc(acikIl, true, hataFn); return; }
+      var f = ilceFc && ilceFc.features.filter(function (x) { return String(x.properties.osm_id) === ilceSel.value; })[0];
+      if (f) { gorunur = true; katman(); sec(f, f.properties.ilce_adi + ' (' + il.ad + ')', f.properties.alan_km2, true); }
+    });
+    api.ilTik = function (ad) { if (!oz) return; var n = nrm(ad), il = oz.iller.filter(function (i) { return nrm(i.ad) === n; })[0]; if (il) { ilSel.value = il.kod; ilAc(il.kod, false, hataFn); } };
+    // ilçenin üzerine gelince adı; tıklayınca seçilir
+    var ip = document.createElement('div'); ip.className = 'harita-ipucu'; ip.hidden = true; map.getContainer().appendChild(ip);
+    function bul(e) { if (api._cizim || (api.ilSecte && api.ilSecte()) || !map.getLayer(lid + '-fill')) return null; return map.queryRenderedFeatures(e.point, { layers: [lid + '-fill'] })[0] || null; }
+    api.ready.then(function () {
+      map.on('mousemove', function (e) {
+        var f = bul(e); if (!f) { ip.hidden = true; return; }
+        ip.innerHTML = '<strong></strong><span></span>'; ip.firstChild.textContent = f.properties.ilce_adi; ip.lastChild.textContent = num(+f.properties.alan_km2) + ' km² · seçmek için tıklayın';
+        ip.hidden = false; ip.style.left = Math.max(4, Math.min(map.getContainer().clientWidth - 224, e.point.x + 14)) + 'px'; ip.style.top = Math.min(map.getContainer().clientHeight - 60, e.point.y + 14) + 'px';
+        map.getCanvas().style.cursor = 'pointer';
+      });
+      map.on('mouseout', function () { ip.hidden = true; });
+      map.on('click', function (e) {
+        var f = bul(e); if (!f) return; ip.hidden = true;
+        var tam = ilceFc.features.filter(function (x) { return String(x.properties.osm_id) === String(f.properties.osm_id); })[0], il = ilBul(acikIl);
+        if (!tam || !il) return;
+        ilceSel.value = String(tam.properties.osm_id); sec(tam, tam.properties.ilce_adi + ' (' + il.ad + ')', tam.properties.alan_km2, false);
+      });
+    });
+    return {
+      hata: function (fn) { hataFn = fn; },
+      ilceGizle: function () { gorunur = false; katman(); }, // aracın sonucu çizilince ilçe tıklaması karışmasın
+      ilceGoster: function () { gorunur = true; katman(); },
+      cizimeGec: function () { if (ilceSel.value) ilceSel.value = ''; }
+    };
+  };
   // seçim dışındaki birimlerin dolgu saydamlığı ve renk yardımcı işlevi (hex → rgba)
   H.SOLUK = 0.32;
   H.rgba = function (hex, a) { var h = String(hex).replace('#', ''); if (h.length === 3) h = h.replace(/./g, '$&$&'); var n = parseInt(h, 16); return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; };
@@ -594,225 +691,34 @@
   window.HARITA = H;
 })();
 
-/* Yükseklik karosu okuyucu (tarayıcı): Terrain Tiles terrarium PNG → Float32Array. window.DEMYUKLE
- * Karolar AWS Açık Veri kovasından doğrudan istenir (sunucumuza yük yok); aynı karo bir kez indirilir.
- */
-(function () {
-  'use strict';
-  var URL_SABLON = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-  var ATIF = 'Yükseklik: <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank" rel="noopener">Terrain Tiles</a> (Mapzen; ' +
-    '<a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md" target="_blank" rel="noopener">kaynaklar</a>: EU-DEM © Copernicus, SRTM ve GMTED2010 USGS, ETOPO1 NOAA)';
-  // İndirilen türev ürünlere yazılan atıf (Tilezen/joerd atıf koşulları; Claude denetimi D3-27)
-  var ATIF_METIN = 'Yükseklik verisi: Terrain Tiles (Mapzen; Amazon Web Services Açık Veri Kaydı). Kaynaklar: EU-DEM - Produced using Copernicus data and information funded by the European Union - EU-DEM layers; ' +
-    'SRTM ve GMTED2010 - U.S. Geological Survey; ETOPO1 - NOAA National Centers for Environmental Information. Ayrıntı: https://github.com/tilezen/joerd/blob/master/docs/attribution.md. Türetilmiş ürün: topografya.com.tr';
-  function ascii(t) { var m = { 'ç': 'c', 'Ç': 'C', 'ğ': 'g', 'Ğ': 'G', 'ı': 'i', 'İ': 'I', 'ö': 'o', 'Ö': 'O', 'ş': 's', 'Ş': 'S', 'ü': 'u', 'Ü': 'U', 'â': 'a', 'î': 'i', 'û': 'u' }; return t.replace(/[^\x20-\x7E]/g, function (c) { return m[c] || '?'; }); }
-  function xmlEsc(t) { return t.replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); }
-  // ad uzantısına göre atıf ekler: GeoJSON "attribution" üyesi, KML <description>, DXF 999 açıklama satırları, ZIP içine BENIOKU.txt
-  function atifEkle(ad, veri) {
-    var F = window.TA.F, enc = new TextEncoder(), dec = new TextDecoder('utf-8');
-    if (/\.(geo)?json$/i.test(ad)) { var o = JSON.parse(typeof veri === 'string' ? veri : dec.decode(veri)); o.attribution = ATIF_METIN; return JSON.stringify(o); }
-    if (/\.kml$/i.test(ad)) { var k = typeof veri === 'string' ? veri : dec.decode(veri); return k.replace(/<Document>/, '<Document><description>' + xmlEsc(ATIF_METIN) + '</description>'); }
-    if (/\.dxf$/i.test(ad)) { var on = enc.encode('999\r\n' + ascii(ATIF_METIN).replace(/(.{1,240})(\s|$)/g, '$1\r\n999\r\n').replace(/\r\n999\r\n$/, '\r\n')), u = typeof veri === 'string' ? enc.encode(veri) : veri, r = new Uint8Array(on.length + u.length); r.set(on); r.set(u, on.length); return r; }
-    if (/\.zip$/i.test(ad)) { var z = F.unzip(veri); z['BENIOKU.txt'] = enc.encode(ATIF_METIN.replace(/\. /g, '.\r\n') + '\r\n'); return F.zip(z); }
-    return veri;
-  }
-  var onbellek = {}, kuyruk = [], aktif = 0, ES = 8, sayac = { istenen: 0, gelen: 0 };
-  function sira() {
-    while (aktif < ES && kuyruk.length) {
-      var is = kuyruk.shift(); aktif++;
-      is().then(function () { aktif--; sira(); }, function () { aktif--; sira(); });
-    }
-  }
-  function cozumle(blob) {
-    return createImageBitmap(blob).then(function (bm) {
-      var c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(256, 256) : Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
-      var x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(bm, 0, 0);
-      return window.TA.DEM.decodeTerrarium(x.getImageData(0, 0, 256, 256).data);
-    });
-  }
-  function getTile(z, x, y) {
-    var k = z + '/' + x + '/' + y;
-    if (!onbellek[k]) {
-      sayac.istenen++;
-      onbellek[k] = new Promise(function (res, rej) {
-        kuyruk.push(function () {
-          return fetch(URL_SABLON.replace('{z}', z).replace('{x}', x).replace('{y}', y), { mode: 'cors' })
-            .then(function (r) { if (r.status === 404) return null; if (!r.ok) throw new Error('Yükseklik karosu alınamadı (' + r.status + ')'); return r.blob().then(cozumle); })
-            .then(function (t) { sayac.gelen++; if (D.ilerleme) D.ilerleme(sayac); res(t); }, function (e) { delete onbellek[k]; sayac.gelen++; if (D.ilerleme) D.ilerleme(sayac); rej(e); });
-        });
-        sira();
-      });
-    }
-    return onbellek[k];
-  }
-  var D = {
-    ATIF: ATIF, ATIF_METIN: ATIF_METIN, ATIF_ASCII: ascii(ATIF_METIN), atifEkle: atifEkle, getTile: getTile, ilerleme: null,
-    // bbox için mozaik; maxPx ile yakınlık sınırlanır. Önizleme ortamında dış kaynak kapalıysa anlaşılır hata verir.
-    mozaik: function (bbox, maxPx, z) {
-      var DEM = window.TA.DEM; sayac.istenen = 0; sayac.gelen = 0;
-      var zz = z || DEM.zoomSec(bbox, maxPx || 1.5e6, 64);
-      return DEM.mozaik(bbox, zz, getTile).then(function (m) {
-        var bos = 0; for (var i = 0; i < m.data.length; i += 97) if (!isFinite(m.data[i])) bos++;
-        if (bos > m.data.length / 97 * 0.98) throw new Error(window.TOPO_BASEMAP === 'offline' ? 'Yükseklik verisi bu önizlemede yüklenemiyor (dış kaynaklar kapalı); sitede ve yerel pakette çalışır.' : 'Yükseklik verisi alınamadı; bağlantınızı denetleyip yeniden deneyin.');
-        return m;
-      });
-    }
-  };
-  window.DEMYUKLE = D;
-})();
 
-/* Arazi araçları ortak arayüz yardımcıları. window.ARAZI */
-(function () {
+/* Alan Birim Çevirici arayüzü */
+(window.TOOLS = window.TOOLS || {}).alan = { init: function (root) {
   'use strict';
-  var A = {};
-  // Alan seçimi: [data-alan="cokgen"] çokgen çiz, [data-alan="gorunur"] görünür alan, [data-alan="temizle"].
-  // onSec({ ring: [[lon, lat]…] kapalı, bbox }) çağrılır.
-  A.alanSecici = function (api, root, onSec, opts) {
-    opts = opts || {};
-    var U = window.U, durum = { ring: null };
-    var dr = window.HARITA.drawer(api, function (f) {
-      basili(null); dr.setMode(null);
-      sec(f.geometry.coordinates[0]);
-    });
-    function basili(m) { U.$$('[data-alan]', root).forEach(function (b) { if (b.dataset.alan === 'cokgen') b.setAttribute('aria-pressed', m === 'cokgen' ? 'true' : 'false'); }); }
-    function sec(ring) {
-      var b = [Infinity, Infinity, -Infinity, -Infinity]; ring.forEach(function (c) { b[0] = Math.min(b[0], c[0]); b[1] = Math.min(b[1], c[1]); b[2] = Math.max(b[2], c[0]); b[3] = Math.max(b[3], c[1]); });
-      durum.ring = ring; durum.bbox = b;
-      api.setData('alan', { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } }] }, { fillOpacity: 0, width: 2, dash: [3, 2] });
-      onSec(durum);
+  var O = window.TA.O, K = window.TA.K, U = window.U, $ = function (s) { return U.$(s, root); };
+  O.AREA_UNITS.forEach(function (u) { $('#ab-unit').add(new Option(u.label, u.id)); });
+  $('#ab-unit').value = 'm2';
+  function dec(v) { var a = Math.abs(v); return a === 0 ? 0 : a >= 1000 ? 2 : a >= 1 ? 4 : a >= 0.001 ? 6 : 9; }
+  function run() {
+    var v = K.parseNumber($('#ab-val').value, { tr: true }), u = $('#ab-unit').value, err = $('#ab-err');
+    if (!isFinite(v) || v < 0) {
+      err.textContent = 'Sıfır ya da pozitif bir sayı girin (ör. 12.345,67).'; err.hidden = false;
+      // geçersiz girdide önceki sonuç ekranda kalmaz (yanlışlıkla kopyalanmasın)
+      $('#ab-out').tBodies[0].innerHTML = ''; $('#ab-tapu').textContent = '–'; $('#ab-meta').textContent = ''; return;
     }
-    U.$$('[data-alan]', root).forEach(function (b) {
-      b.addEventListener('click', function () {
-        var t = b.dataset.alan;
-        if (t === 'cokgen') { var acik = dr.mode === 'Polygon'; dr.setMode(acik ? null : 'Polygon'); basili(acik ? null : 'cokgen'); }
-        else if (t === 'gorunur') {
-          dr.setMode(null); basili(null);
-          var bb = api.map.getBounds(), w = bb.getWest(), s = bb.getSouth(), e = bb.getEast(), n = bb.getNorth();
-          // kenarlardan %4 içeri: seçim çerçevesi görünsün
-          var dx = (e - w) * 0.04, dy = (n - s) * 0.04; w += dx; e -= dx; s += dy; n -= dy;
-          sec([[w, s], [e, s], [e, n], [w, n], [w, s]]);
-        } else if (t === 'temizle') { dr.setMode(null); basili(null); durum.ring = null; api.remove('alan'); if (opts.onTemizle) opts.onTemizle(); }
-      });
-    });
-    durum.sec = sec; durum.drawer = dr;
-    return durum;
-  };
-  // Mozaik ızgarasından renkli görüntü (data URL). renk(k) → [r, g, b, a] ya da null (saydam)
-  A.resim = function (m, renk) {
-    var c = document.createElement('canvas'); c.width = m.w; c.height = m.h;
-    var x = c.getContext('2d'), im = x.createImageData(m.w, m.h), d = im.data;
-    for (var k = 0; k < m.w * m.h; k++) { var r = renk(k); if (!r) continue; d[k * 4] = r[0]; d[k * 4 + 1] = r[1]; d[k * 4 + 2] = r[2]; d[k * 4 + 3] = r[3] == null ? 255 : r[3]; }
-    x.putImageData(im, 0, 0);
-    return c.toDataURL('image/png');
-  };
-  A.hex = function (h) { var n = parseInt(h.slice(1), 16); return [n >> 16, n >> 8 & 255, n & 255]; };
-  // Alan için uygun 3° TM orta meridyeni
-  A.tmCm = function (lon) { var cms = window.TA.K.TM_CMS, b = cms[0]; cms.forEach(function (c) { if (Math.abs(lon - c) < Math.abs(lon - b)) b = c; }); return b; };
-  A.ilerleme = function (el) { window.DEMYUKLE.ilerleme = function (s) { el.textContent = 'Yükseklik verisi yükleniyor: ' + s.gelen + ' / ' + s.istenen + ' karo'; }; };
-  A.alanYaz = function (m2) { var U = window.U; return m2 >= 1e6 ? U.num(m2 / 1e6, 3) + ' km²' : U.num(m2 / 1e4, 2) + ' ha'; };
-  // Çokgen için en çok alan (km²): veri ~15 m piksel; büyük alanlarda yakınlık düşer, uyarı verilir
-  A.MAX_KM2 = 2500;
-  window.ARAZI = A;
-})();
-
-/* Görünürlük Analizi arayüzü */
-(window.TOOLS = window.TOOLS || {}).gorunurluk = { init: function (root) {
-  'use strict';
-  var DEM = window.TA.DEM, GT = window.TA.GT, GD = window.TA.GD, K = window.TA.K, U = window.U, AR = window.ARAZI, Y = window.DEMYUKLE, $ = function (s) { return U.$(s, root); };
-  var api = window.HARITA.create($('#gr-map'), { center: [35.2, 39.1], zoom: 5, turkiye: true, ilSec: true });
-  api.saydamlik(['gr-ras']); // tematik katman opaklığı
-  api.ekAtif(Y.ATIF);
-  var mod = 'alan', st = { A: null, B: null, vs: null, m: null, hat: null };
-  function err(m) { var e = $('#gr-err'); e.textContent = m || ''; e.hidden = !m; }
-  AR.ilerleme($('#gr-durum'));
-  function sayi(id, ad, min, max) { var v = K.parseNumber($(id).value); if (!isFinite(v) || v < min || v > max) throw new Error(ad + ' ' + min + ' ile ' + max + ' arasında olmalı'); return v; }
-  function temizle() { st.A = st.B = null; st.vs = st.hat = null; ['gr-ras', 'gr-nok', 'gr-cizgi', 'gr-engel'].forEach(api.remove); $('#gr-exp').hidden = true; $('#gr-fig').hidden = true; $('#gr-kv').innerHTML = ''; $('#gr-big').textContent = '—'; $('#gr-meta').textContent = ''; }
-  U.$('.subtabs[data-group="gr"]', root).addEventListener('tabchange', function (e) {
-    mod = e.detail; temizle(); err('');
-    $('#gr-rw').hidden = mod !== 'alan'; $('#gr-leg').hidden = mod !== 'alan';
-    $('#gr-ht').value = mod === 'alan' ? '0' : '1,70';
-    $('#gr-ipucu').textContent = (api.ilSecte() ? 'Önce haritada çalışacağınız ile tıklayarak yakınlaşın; sonra ' : 'Haritada ') + (mod === 'alan' ? 'bakış noktasına tıklayın.' : 'önce gözlemci (A), sonra hedef (B) noktasına tıklayın.');
-  });
-  function noktalar() {
-    var f = []; if (st.A) f.push({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: st.A } }); if (st.B) f.push({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: st.B } });
-    api.setData('gr-nok', { type: 'FeatureCollection', features: f }, { radius: 7, color: '#F2A900' });
+    err.hidden = true;
+    var r = O.convertArea(v, u);
+    $('#ab-out').tBodies[0].innerHTML = O.AREA_UNITS.map(function (x) {
+      var val = r[x.id], d = dec(val);
+      return '<tr' + (x.id === u ? ' class="hl"' : '') + '><td>' + U.esc(x.label) + '</td><td class="num">' + U.num(val, d) + '</td><td>' + U.copyBtn(val.toFixed(d)) + '</td></tr>';
+    }).join('');
+    var b = O.donumBreakdown(Math.round(r.m2 * 100) / 100); // gösterim hassasiyetine yuvarlanıp bölünür (999,999 m² → 1 dönüm 0,00 m²)
+    $('#ab-tapu').textContent = U.num(b.donum, 0) + ' dönüm ' + U.num(b.m2, 2) + ' m²';
+    $('#ab-meta').textContent = U.num(r.m2, 2) + ' m² · ' + U.num(r.ha, 4) + ' ha';
   }
-  api.ready.then(function () {
-    api.map.getCanvas().style.cursor = 'crosshair';
-    api.map.on('click', function (e) {
-      if (api.ilSecte()) return; // Türkiye görünümünde tıklama ile yakınlaşır
-      var p = [e.lngLat.lng, e.lngLat.lat]; err('');
-      if (mod === 'alan') { st.A = p; noktalar(); alanHesapla(); }
-      else { if (!st.A || st.B) { temizle(); st.A = p; } else st.B = p; noktalar(); if (st.B) hatHesapla(); }
-    });
-  });
-  ['#gr-ho', '#gr-ht', '#gr-r', '#gr-k'].forEach(function (id) { $(id).addEventListener('change', function () { if (mod === 'alan' && st.A) alanHesapla(); if (mod === 'hat' && st.B) hatHesapla(); }); });
-  function alanHesapla() {
-    var ho, ht, r, k;
-    try { ho = sayi('#gr-ho', 'Gözlemci yüksekliği', 0, 1000); ht = sayi('#gr-ht', 'Hedef yüksekliği', 0, 1000); r = sayi('#gr-r', 'Yarıçap', 100, 30000); k = sayi('#gr-k', 'Kırılma katsayısı', -1, 1); } catch (e) { err(e.message); return; }
-    var A = st.A, dLat = r / 111132, dLon = r / (111320 * Math.cos(A[1] * Math.PI / 180));
-    Y.mozaik([A[0] - dLon, A[1] - dLat, A[0] + dLon, A[1] + dLat], 1.6e6).then(function (m) {
-      $('#gr-durum').textContent = '';
-      var vs = DEM.gorunurluk(m, A[0], A[1], ho, ht, r, k);
-      st.m = m; st.vs = vs;
-      api.setImage('gr-ras', AR.resim(m, function (q) { var v = vs.grid[q]; return v === 1 ? [46, 158, 91, 170] : v === 0 ? [40, 40, 40, 120] : v === 2 ? [230, 160, 20, 150] : null; }), DEM.koseler(m), 1);
-      $('#gr-eb').textContent = 'Görünür alan';
-      $('#gr-big').textContent = AR.alanYaz(vs.gorunurAlan) + ' · %' + U.num(vs.gorunurAlan / vs.toplamAlan * 100, 1);
-      $('#gr-belirsiz').hidden = !(vs.belirsizAlan > 0);
-      $('#gr-meta').textContent = U.num(r / 1000, 1) + ' km yarıçap · karo pikseli ≈ ' + U.num(DEM.pikselBoyu(A[1], m.z), 0) + ' m' + (m.eksik ? ' · ' + m.eksik + ' karo eksik' : '');
-      var ufuk = Math.sqrt(2 * 6371000 * ho / (1 - k));
-      $('#gr-kv').innerHTML = '<dt>Bakış noktası</dt><dd>' + U.num(A[1], 6) + '°, ' + U.num(A[0], 6) + '° · zemin ' + U.num(vs.gozKotu - ho, 1) + ' m · göz ' + U.num(vs.gozKotu, 1) + ' m</dd>' +
-        '<dt>İncelenen alan</dt><dd>' + AR.alanYaz(vs.toplamAlan) + '</dd><dt>Düz arazide ufuk</dt><dd>≈ ' + U.num(ufuk / 1000, 2) + ' km (' + U.num(ho, 1) + ' m göz yüksekliği)</dd>';
-      $('#gr-exp').hidden = false; $('#gr-tif').hidden = false; $('#gr-csv').hidden = true;
-    }).catch(function (e) { $('#gr-durum').textContent = ''; err(e.message); });
-  }
-  function hatHesapla() {
-    var ho, ht, k;
-    try { ho = sayi('#gr-ho', 'Gözlemci yüksekliği', 0, 1000); ht = sayi('#gr-ht', 'Hedef yüksekliği', 0, 1000); k = sayi('#gr-k', 'Kırılma katsayısı', -1, 1); } catch (e) { err(e.message); return; }
-    var A = st.A, B = st.B, L = GD.inverse(A[1], A[0], B[1], B[0]).s;
-    if (L > 100000) { err('A ile B arası 100 km\'den uzun.'); return; }
-    var pay = 0.003;
-    Y.mozaik([Math.min(A[0], B[0]) - pay, Math.min(A[1], B[1]) - pay, Math.max(A[0], B[0]) + pay, Math.max(A[1], B[1]) + pay], 2.5e6).then(function (m) {
-      $('#gr-durum').textContent = '';
-      var adim = Math.max(2, Math.min(DEM.pikselBoyu(A[1], m.z) / 2, L / 1500));
-      var g = DEM.gorusHatti(m, A, B, ho, ht, adim, k); st.hat = g;
-      api.setData('gr-cizgi', { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [A, B] } }] }, { width: 3, line: g.gorunur === true ? '#2E9E5B' : g.gorunur === false ? '#B3261E' : '#E0A100', dash: g.gorunur === true ? [1, 0] : [2, 1.5] });
-      if (g.engel) api.setData('gr-engel', { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [g.engel.lon, g.engel.lat] } }] }, { radius: 7, color: '#B3261E' }); else api.remove('gr-engel');
-      $('#gr-eb').textContent = 'Görüş hattı';
-      $('#gr-big').textContent = g.gorunur === true ? 'B noktası görünür' : g.gorunur === false ? 'Görüş engelleniyor' : 'Belirlenemedi: kesitte yükseklik verisi eksik';
-      $('#gr-meta').textContent = U.num(g.uzunluk / 1000, 3) + ' km · karo pikseli ≈ ' + U.num(DEM.pikselBoyu(A[1], m.z), 0) + ' m';
-      $('#gr-kv').innerHTML = '<dt>Göz kotu (A)</dt><dd>' + U.num(g.gozKotu, 1) + ' m</dd><dt>Hedef kotu (B)</dt><dd>' + U.num(g.hedefKotu, 1) + ' m</dd>' +
-        (g.engel ? '<dt>İlk engel</dt><dd>A\'dan ' + U.num(g.engel.d, 0) + ' m · arazi ' + U.num(g.engel.z, 1) + ' m · görüş çizgisini ≈ ' + U.num(g.engel.asim, 1) + ' m aşıyor</dd>' : '') +
-        (g.eksik ? '<dt>Eksik yükseklik verisi</dt><dd>Kesit örneklerinin %' + U.num(g.eksik.oran * 100, 1) + '\'inde veri yok (ilk boşluk A\'dan ≈ ' + U.num(g.eksik.ilkUzaklik, 0) + ' m); ' + (g.engel ? 'bilinen arazideki engel nedeniyle sonuç yine de görünmez.' : 'bilinmeyen arazi açık hat sayılmadığından görünürlük kanıtlanamadı.') + '</dd>' : '') +
-        '<dt>Eğrilik + kırılma (B\'de)</dt><dd>' + U.num(DEM.egrilikDuzeltme(g.uzunluk, k), 2) + ' m</dd>';
-      grafik(g, k); $('#gr-fig').hidden = false; $('#gr-exp').hidden = false; $('#gr-tif').hidden = true; $('#gr-csv').hidden = false;
-    }).catch(function (e) { $('#gr-durum').textContent = ''; err(e.message); });
-  }
-  function grafik(g, k) {
-    var W = 720, H = 260, pl = 56, pr = 14, pt = 14, pb = 30, pts = g.profil.filter(function (p) { return isFinite(p.z); });
-    var zz = pts.map(function (p) { return p.z - DEM.egrilikDuzeltme(p.d, k); }).concat([g.gozKotu, g.hedefKotu - DEM.egrilikDuzeltme(g.uzunluk, k)]);
-    var zmin = Math.min.apply(null, zz), zmax = Math.max.apply(null, zz), dz = Math.max(5, zmax - zmin); zmin -= dz * 0.08; zmax += dz * 0.08;
-    var X = function (d) { return pl + (W - pl - pr) * d / g.uzunluk; }, Yf = function (z) { return H - pb - (H - pt - pb) * (z - zmin) / (zmax - zmin); };
-    var h = '', ad = [1, 2, 5, 10, 20, 50, 100, 200, 500].filter(function (s) { return (zmax - zmin) / s <= 6; })[0] || 1000;
-    for (var v = Math.ceil(zmin / ad) * ad; v <= zmax; v += ad) h += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + Yf(v).toFixed(1) + '" y2="' + Yf(v).toFixed(1) + '" stroke="var(--rule)"/><text class="svg-text" x="' + (pl - 6) + '" y="' + (Yf(v) + 4).toFixed(1) + '" text-anchor="end">' + v + '</text>';
-    var yol = pts.map(function (p, i) { return (i ? 'L' : 'M') + X(p.d).toFixed(1) + ',' + Yf(p.z - DEM.egrilikDuzeltme(p.d, k)).toFixed(1); }).join('');
-    h += '<path d="' + yol + 'L' + X(g.uzunluk) + ',' + (H - pb) + 'L' + pl + ',' + (H - pb) + 'Z" fill="#E9DCC6" stroke="#8A4B00" stroke-width="1.2"/>';
-    var zB = g.hedefKotu - DEM.egrilikDuzeltme(g.uzunluk, k);
-    h += '<line x1="' + X(0) + '" y1="' + Yf(g.gozKotu).toFixed(1) + '" x2="' + X(g.uzunluk) + '" y2="' + Yf(zB).toFixed(1) + '" stroke="var(--text)" stroke-dasharray="6 4" stroke-width="1.4"/>';
-    pts.forEach(function (p, i) { if (i === 0) return; var zl = g.gozKotu + (zB - g.gozKotu) * p.d / g.uzunluk, zc = p.z - DEM.egrilikDuzeltme(p.d, k); if (zc > zl && p.d < g.uzunluk) h += '<line x1="' + X(p.d).toFixed(1) + '" x2="' + X(p.d).toFixed(1) + '" y1="' + Yf(zl).toFixed(1) + '" y2="' + Yf(zc).toFixed(1) + '" stroke="#B3261E" stroke-width="2"/>'; });
-    h += '<circle cx="' + X(0) + '" cy="' + Yf(g.gozKotu).toFixed(1) + '" r="5" fill="#F2A900" stroke="var(--text)"/><text class="svg-strong" x="' + (X(0) + 8) + '" y="' + (Yf(g.gozKotu) - 8).toFixed(1) + '">A</text>';
-    h += '<circle cx="' + X(g.uzunluk) + '" cy="' + Yf(zB).toFixed(1) + '" r="5" fill="#F2A900" stroke="var(--text)"/><text class="svg-strong" x="' + (X(g.uzunluk) - 16) + '" y="' + (Yf(zB) - 8).toFixed(1) + '">B</text>';
-    h += '<text class="svg-text" x="' + pl + '" y="' + (H - 8) + '">0</text><text class="svg-text" x="' + (W - pr) + '" y="' + (H - 8) + '" text-anchor="end">' + U.num(g.uzunluk / 1000, 2) + ' km</text>';
-    $('#gr-svg').innerHTML = h;
-  }
-  $('#gr-tif').addEventListener('click', function () {
-    if (!st.vs) return; var m = st.m, g = DEM.georef(m);
-    U.download('gorunurluk.tif', GT.yaz({ w: m.w, h: m.h, data: st.vs.grid, x0: g.x0, y0: g.y0, px: g.px, py: g.px, epsg: 3857, nodata: 255, aciklama: 'Gorunurluk: 1 gorunur, 0 gorunmez, 2 belirsiz (yukseklik verisi eksik)', telif: window.DEMYUKLE.ATIF_ASCII }), 'image/tiff');
-  });
-  $('#gr-csv').addEventListener('click', function () {
-    var g = st.hat; if (!g) return;
-    U.download('gorus_hatti.csv', U.csvRapor([['mesafe_m', 'enlem', 'boylam', 'arazi_kot_m', 'gorus_cizgisi_kot_m']].concat(g.profil.map(function (p) { return [p.d.toFixed(2), p.lat.toFixed(7), p.lon.toFixed(7), isFinite(p.z) ? p.z.toFixed(2) : '', p.gorusKotu != null ? p.gorusKotu.toFixed(2) : '']; }))), 'text/csv');
-  });
+  $('#ab-val').addEventListener('input', run); $('#ab-unit').addEventListener('change', run);
+  $('#ab-form').addEventListener('submit', function (e) { e.preventDefault(); run(); });
+  run();
 }};
 
-(function(){var s=document.getElementById('t-gorunurluk');U.subtabs(s);TOOLS['gorunurluk'].init(s);})();
+(function(){var s=document.getElementById('t-alan');U.subtabs(s);TOOLS['alan'].init(s);})();
